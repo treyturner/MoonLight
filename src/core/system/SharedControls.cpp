@@ -212,7 +212,11 @@ void SharedControls::overrideFromLook(const char* param, const Scheduler::Write&
     for (uint16_t i = 0; i < valueCount_; i++) {
         auto& v = values_[i];
         if (std::strcmp(v.param, param) != 0) continue;
-        if (timed && v.group != mode.group) continue;
+        if (timed && v.group != mode.group) {
+            // holds() checks every group. A matching value elsewhere must allow a local return.
+            v.superseded = true;
+            continue;
+        }
         if (timed && v.stamp.newerThan(mode.stamp)) {
             if (!v.pending) restoreValue(v);
             continue;   // a later move still in flight plays at its own deadline

@@ -140,7 +140,7 @@ struct Member {
     ClockGuard clock;
     Scheduler scheduler;
     Devices* devices = new Devices;
-    DeviceGroup* group = new DeviceGroup;
+    DeviceGroup* group;
     ControlModule* control = new ControlModule;
     Lamp* lamp = new Lamp;
     Radio* radio = new Radio;
@@ -156,12 +156,17 @@ struct Member {
         scheduler.addModule(radio);
         scheduler.addModule(control);
         scheduler.setup();
-        devices->addChild(group);
-        group->setName("Stage");
-        group->setup();
+        group = addGroup("Stage");
         REQUIRE(scheduler.setControl("Control", "fader1Target", "{\"value\":\"Lamp.brightness\"}") == Scheduler::SetControlResult::Ok);
     }
     ~Member() { scheduler.release(); }
+    DeviceGroup* addGroup(const char* name) {
+        auto* g = new DeviceGroup;
+        devices->addChild(g);
+        g->setName(name);
+        g->setup();
+        return g;
+    }
     const char* id() const { return group->groupId(); }
 };
 
@@ -302,22 +307,16 @@ void settleLook(RecordingSync& sync, Member& m) {
 }  // namespace
 
 TEST_CASE("a look applied here goes out as its document in chunks, to every group held") {
-    Member m;
+    LookCase t;
     const PresetFile preset("sunset", speedDoc());
-    {
-        RecordingSync sync(*m.devices);
-        sync.tick(*m.devices, m.saved, sizeof(m.saved));
-        sync.sent.clear();
-        sync.lookApplied("sunset");
-        const auto chunks = sync.to(SharedControls::kChunkAddress);
-        REQUIRE(chunks.size() == 1);   // a small preset is one chunk
-        osc::Reader r(chunks[0].data(), chunks[0].size(), SharedControls::kChunkAddress);
-        CHECK(std::string(r.str()) == m.id());
-        CHECK(std::string(r.str()) == "sunset");
-        r.i64(); r.i32();
-        CHECK(r.i32() == speedDoc().size());
-        sync.close();
-    }
+    t.sync.lookApplied("sunset");
+    const auto chunks = t.sync.to(SharedControls::kChunkAddress);
+    REQUIRE(chunks.size() == 1);   // a small preset is one chunk
+    osc::Reader r(chunks[0].data(), chunks[0].size(), SharedControls::kChunkAddress);
+    CHECK(std::string(r.str()) == t.m.id());
+    CHECK(std::string(r.str()) == "sunset");
+    r.i64(); r.i32();
+    CHECK(r.i32() == speedDoc().size());
 }
 
 // A member saves the look it takes, as the maker saves the preset it applied, so a group whose members all lose power comes back on it.
@@ -559,10 +558,7 @@ TEST_CASE("a group that leaves this device takes its values and look with it, so
         sync.tick(*m.devices, m.saved, sizeof(m.saved));
         for (int i = 0; i < 9; i++) {
             platform::setTestNowMs(2000 + 1000 * i);   // each group its own moment
-            auto* g = new DeviceGroup;
-            m.devices->addChild(g);
-            g->setName("Passing");
-            g->setup();
+            auto* g = m.addGroup("Passing");
             sync.tick(*m.devices, m.saved, sizeof(m.saved));
             const auto look = lookAdvert(g->groupId(), "warm", static_cast<uint64_t>(50000 + 1000 * i) << 16, 20, 1, 1);   // a look and a value of its own
             const auto value = valuesMessage(g->groupId(), "Lamp.speed", 5, static_cast<uint64_t>(50000 + 1000 * i) << 16);
@@ -749,24 +745,34 @@ TEST_CASE("SuperSync sends a saved look immediately and lights the latest pad on
 }
 
 TEST_CASE("restoring a switch after a look shares the original value again") {
-    PresetFile off("off", R"({"Effects":{"on":false}})");
+    constexpr auto off = R"({"Effects":{"on":false}})";
+    PresetFile preset("off", off);
     Member m;
     m.lamp->setName("Effects");
     m.scheduler.setControl("Control", "switch1Target", R"({"value":"Effects.on"})");
+    DeviceGroup* other = nullptr;
+    SUBCASE("a local look in one group") {}
+    SUBCASE("a look from one of two groups") { other = m.addGroup("Other"); }
     RecordingSync sync(*m.devices);
     sync.tick(*m.devices, m.saved, sizeof(m.saved));
     sync.sent.clear();
     m.scheduler.setControl("Control", "switch1", R"({"value":true})");
     const auto first = sync.to(SharedControls::kValuesAddress);
-    REQUIRE(first.size() == 1);
-    REQUIRE(m.control->applyLookByName("off"));
-    sync.handle(*m.devices, first[0].data(), first[0].size());   // a delayed repeat of the old switch
+    REQUIRE(first.size() == (other ? 2 : 1));
+    if (other) {
+        const auto look = lookChunk(m.id(), "off", uint64_t{5000} << 16, off, 0);
+        sync.handle(*m.devices, look.data(), look.size());
+        settleLook(sync, m);
+    } else REQUIRE(m.control->applyLookByName("off"));
+    for (const auto& p : first) sync.handle(*m.devices, p.data(), p.size());   // delayed repeats
     REQUIRE_FALSE(m.lamp->on);
     sync.sent.clear();
     m.scheduler.setControl("Control", "switch1", R"({"value":true})");
     const auto values = sync.to(SharedControls::kValuesAddress);
-    REQUIRE(values.size() == 1);
-    CHECK(readValues(values[0]).value == 1);
+    REQUIRE(values.size() == first.size());
+    CHECK(readValues(values[0]).id == m.id());
+    if (other) CHECK(readValues(values[1]).id == other->groupId());
+    for (const auto& p : values) CHECK(readValues(p).value == 1);
     sync.close();
 }
 
