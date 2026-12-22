@@ -166,6 +166,31 @@ public:
         ReadOnly,         ///< tried to write a display-only control
     };
 
+    /// Optional timing for configured writes. A surface reads the requested value while the module still renders the old one.
+    struct Timing {
+        /// Released with the service providing the timing.
+        virtual ~Timing() = default;
+        /// Accept a configured change for later playback, or leave it to setControl.
+        virtual bool defer(const char* module, const ControlDescriptor& c, const char* json) = 0;
+        /// Read the latest input while playback is pending.
+        virtual bool requested(const char* module, const char* name, int32_t& value) const = 0;
+        /// Take a saved effects preset for playback at a frame boundary.
+        virtual bool deferLook(const char* name, const char* doc, uint32_t id) = 0;
+    };
+    /// The active timing service, detached when it closes.
+    Timing* timing = nullptr;
+    /// Whether a scheduled change is being applied, so surfaces can suppress echoes.
+    bool applyingNow() const { return immediate_; }
+    /// Keep a document or an incoming change atomic, including writes made by its reactions.
+    struct Immediate {
+        Scheduler& s;   ///< Scheduler handling this write
+        bool was;       ///< Previous scope
+        /// Apply this change and its nested writes together.
+        explicit Immediate(Scheduler& scheduler) : s(scheduler), was(s.immediate_) { s.immediate_ = true; }
+        /// Restore the timing of the enclosing write.
+        ~Immediate() { s.immediate_ = was; }
+    };
+
     /// Set one control by module and control name, applying the whole control-change reaction: @xref{driving-one-control-from-anywhere}.
     SetControlResult setControl(const char* moduleName, const char* controlName, const char* valueJson, bool live = false);
 
@@ -173,10 +198,10 @@ public:
     void reactToControlChange(MoonModule* target, const char* controlName);
 
     /// Read one control as a byte, in the units a surface speaks, or false when there is none.
-    bool getControl(const char* moduleName, const char* controlName, uint8_t& out) const;
+    bool getControl(const char* moduleName, const char* controlName, uint8_t& out, bool requested = false) const;
 
     /// Read one control at its own width, signed, or false when there is no numeric reading.
-    bool getControlWide(const char* moduleName, const char* controlName, int32_t& out) const;
+    bool getControlWide(const char* moduleName, const char* controlName, int32_t& out, bool requested = false) const;
 
 private:
     /// The first node in this subtree with the given name, or null.
@@ -199,6 +224,7 @@ private:
     std::atomic<bool> demandOverflow_{false};
     /// A live write is under way, so a write it makes in turn, a slot driving its target, is live too and saves nothing.
     bool liveWrite_ = false;
+    bool immediate_ = false;
     /// Documents waiting for the frame boundary, from the loop's own task only: a show builds a look in one or two, a group member takes one.
     struct PendingAtBoundary { char* text = nullptr; BoundaryDone done = nullptr; uintptr_t tag = 0; StateSource source = StateSource::Live; };
     std::array<PendingAtBoundary, 4> pendingAtBoundary_{};

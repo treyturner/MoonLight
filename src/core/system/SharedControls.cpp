@@ -161,14 +161,32 @@ SharedControls::Value* SharedControls::add(uint32_t group, const char* param, co
     return &v;
 }
 
-bool SharedControls::setLocal(uint32_t group, const char* param, int32_t value, const Stamp& s) {
+bool SharedControls::setLocal(uint32_t group, const char* param, int32_t value, const Stamp& s, bool pending) {
     if (!validParam(param)) return false;
     Value* v = find(group, param);
     if (!v) v = add(group, param, s);
     if (!v) return false;
     v->value = value;
     v->stamp = s;
+    v->pending = pending;
     return true;
+}
+
+bool SharedControls::pending(const char* param, int32_t& value) const {
+    for (uint16_t i = 0; i < valueCount_; i++)
+        if (values_[i].pending && std::strcmp(values_[i].param, param) == 0) { value = values_[i].value; return true; }
+    return false;
+}
+
+void SharedControls::play(const char* param, int32_t value, const Stamp& stamp) {
+    bool ours = false;
+    for (uint16_t i = 0; i < valueCount_; i++) {
+        auto& v = values_[i];
+        if (!v.pending || std::strcmp(v.param, param) != 0) continue;
+        ours = true;
+        v.pending = v.stamp.newerThan(stamp);
+    }
+    if (ours) apply(param, value);
 }
 
 bool SharedControls::holds(const char* param, int32_t value) const {
@@ -196,7 +214,7 @@ size_t SharedControls::writeValues(uint8_t* out, size_t cap, const char* groupId
     uint8_t n = 0;
     for (; from < valueCount_ && n < kPerMessage; from++) {
         const Value& v = values_[from];
-        if (v.group == group && (!param || std::strcmp(v.param, param) == 0)) picked[n++] = from;
+        if (v.group == group && (param ? std::strcmp(v.param, param) == 0 : !v.pending)) picked[n++] = from;
     }
     char tags[4 + 4 * kPerMessage] = ",si";
     for (uint8_t k = 0; k < n; k++) std::strcat(tags, "sihi");
@@ -234,6 +252,10 @@ void SharedControls::mergeOne(uint32_t group, const char* param, int32_t value, 
     if (!v) return;   // older than every value a full table holds: stale
     v->value = value;
     v->stamp = s;
+    for (uint16_t i = 0; i < valueCount_; i++)
+        if (values_[i].pending && s.newerThan(values_[i].stamp) && std::strcmp(values_[i].param, param) == 0)
+            values_[i].pending = false;
+    v->pending = false;
     apply(param, value);
 }
 
@@ -248,6 +270,7 @@ void SharedControls::apply(const char* param, int32_t value) {
     char body[32];
     if (c->type == ControlType::Bool) mm::formatTo(body, sizeof(body), "{\"value\":%s}", value ? "true" : "false");
     else mm::formatTo(body, sizeof(body), "{\"value\":%ld}", static_cast<long>(value));
+    Scheduler::Immediate scope(*sched);
     sched->setControl(module, control, body);
 }
 
@@ -311,13 +334,13 @@ bool SharedControls::readHead(osc::Reader& r, LookHead& h) {
     return r.ok() && h.stamp.valid() && validName(h.name) && h.size && h.size <= uint32_t{kChunkBytes} * kMaxChunks;
 }
 
-void SharedControls::lookLocal(uint32_t group, const char* name, char* doc, const Stamp& s, int64_t atUs) {
+bool SharedControls::lookLocal(uint32_t group, const char* name, char* doc, const Stamp& s, int64_t atUs, uint32_t localId) {
     const size_t size = doc ? std::strlen(doc) : 0;
     Look* l = validName(name) && size && size <= size_t{kChunkBytes} * kMaxChunks ? lookOf(group, true) : nullptr;
-    if (!l) {
+    if (!l || (localId && !effectsOnly(doc))) {
         if (doc) mm::formatTo(lookNote_, sizeof(lookNote_), "look %s not shared", name);
         platform::free(doc);
-        return;
+        return false;
     }
     freeText(*l);
     *l = Look{};
@@ -331,8 +354,10 @@ void SharedControls::lookLocal(uint32_t group, const char* name, char* doc, cons
     l->send = l->have;   // every chunk, from the next read on
     l->sendDueMs = platform::millis();
     l->atUs = atUs;
-    l->applied = true;   // applied here already
+    l->localId = localId;
+    l->applied = !localId;
     lookNote_[0] = 0;
+    return true;
 }
 
 bool SharedControls::merge(uint8_t kind, osc::Reader& r, uint32_t group, Hlc* clock) {
@@ -455,16 +480,16 @@ bool SharedControls::due(const Look& l, int64_t fleetNowUs, bool synced, int64_t
     return !(synced && l.atUs > fleetNowUs && l.atUs - fleetNowUs <= maxHoldUs);   // whole, and its time come or not to be waited for
 }
 
-void SharedControls::tickLooks(int64_t fleetNowUs, bool synced, int64_t maxHoldUs) {
+void SharedControls::tickLooks(int64_t fleetNowUs, bool synced, int64_t maxHoldUs, bool waitLocal) {
     Scheduler* sched = Scheduler::instance();
     for (uint8_t i = 0; sched && i < lookCount_; i++) {
         Look& l = looks_[i];
-        if (!due(l, fleetNowUs, synced, maxHoldUs)) continue;
+        if (!due(l, fleetNowUs, synced && (!l.localId || waitLocal), maxHoldUs)) continue;
         char* copy = static_cast<char*>(platform::alloc(l.size + 1));   // the live apply frees what it takes
         if (!copy) continue;
         std::memcpy(copy, l.text, l.size + 1);
         // Applied as the maker applied it, so it saves here too and the group comes back from a power cycle on it.
-        if (!sched->applyAtFrameBoundary(copy, nullptr, 0, StateSource::Request)) { platform::free(copy); continue; }   // the next read tries again
+        if (!sched->applyAtFrameBoundary(copy, ControlModule::finishLook, l.localId, StateSource::Request)) { platform::free(copy); continue; }   // the next read tries again
         l.applied = true;
         lookNote_[0] = 0;
     }

@@ -260,7 +260,9 @@ The `receivers` of OSC, audio sync and Network Send take a device group's name b
 
 **Action: *remove* an OscService set up only to keep group members in step; membership alone keeps them in step now.**
 
-A member of a device group follows the group's switches, encoders and faders, each as the parameter it drives (`Drivers.brightness`), and its effects presets, with no OSC set up: membership is the one setting. A change made on any member sets that parameter on every other member at one moment of the fleet clock, 100 ms ahead, whatever their own slots drive, and the newer change wins when two meet; the member where it changed leads by those 100 ms. An effects preset applied on one member reaches the others whole, in chunks every member takes from the multicast and repairs on request, and applies at the same moment; a driver or layout preset stays on its board. A member back from a restart takes the group's values within seconds. These travel on the groups' address, 239.255.77.79 port 65510. A script sets a member by MAC with `field: "mac"`; the `device` field takes the picker's index, a number.
+Group members share effects presets and the parameters their switches, encoders and faders drive. A fader mapped to `Drivers.brightness` changes brightness across the group even if the other members map that fader differently. The newer change wins when two arrive together. Members multicast effects presets in chunks and repair missing chunks on request. Driver and layout presets stay on their board.
+
+The group schedules each change 100 ms ahead on the fleet clock. On a SuperSync wall with a synced clock and another present wall member, the board where you make the change waits for that same moment. Its controls follow your hand immediately. Local output stays immediate in other setups. A member back from a restart takes the group's values within seconds. These travel on the groups' address, 239.255.77.79 port 65510. A script sets a member by MAC with `field: "mac"`; the `device` field takes the picker's index, a number.
 
 ### A `latest` host's firmware id is `host-<os>-<arch>`
 

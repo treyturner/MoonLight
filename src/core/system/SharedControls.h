@@ -75,7 +75,11 @@ public:
     static uint32_t keyOf(const char* groupId);
 
     /// Record a change made here to `param` in group `group`, stamped `s`; false when no room holds it.
-    bool setLocal(uint32_t group, const char* param, int32_t value, const Stamp& s);
+    bool setLocal(uint32_t group, const char* param, int32_t value, const Stamp& s, bool pending = false);
+    /// A pending value travels only in its timed bundle. Play the intermediate moves until the latest one, unless a newer writer won.
+    bool pending(const char* param, int32_t& value) const;
+    /// Apply one queued sample and release the last one for periodic sharing.
+    void play(const char* param, int32_t value, const Stamp& stamp);
     /// Whether any group holds `value` for `param`: a value a group set here, which is not sent back.
     bool holds(const char* param, int32_t value) const;
     /// Write group `groupId`'s values from `from` into one message, `from` moved past them; only `param` when it is given.
@@ -90,7 +94,7 @@ public:
     uint16_t valueCount() const { return valueCount_; }
 
     /// Record look `name` applied here, its document `doc` (heap, taken over), stamped `s`, applying on the members at fleet time `atUs` (0: on arrival); its chunks go out on the next reads.
-    void lookLocal(uint32_t group, const char* name, char* doc, const Stamp& s, int64_t atUs);
+    bool lookLocal(uint32_t group, const char* name, char* doc, const Stamp& s, int64_t atUs, uint32_t localId = 0);
     /// Write group `groupId`'s look advertisement into one message; 0 when it has none.
     size_t writeLook(uint8_t* out, size_t cap, const char* groupId) const;
     /// Merge an advertisement, its group id read: a newer look is taken and its chunks asked for. False when this device holds a newer one, which Trickle answers.
@@ -102,7 +106,7 @@ public:
     /// The next message group `groupId` has due at `nowMs`, a chunk to send or a request for missing ones; 0 when none.
     size_t writeDue(uint8_t* out, size_t cap, const char* groupId, uint32_t nowMs);
     /// Every 20 ms: apply each complete look whose time has come, at fleet time `fleetNowUs`, holding one at most `maxHoldUs` ahead while `synced`.
-    void tickLooks(int64_t fleetNowUs, bool synced, int64_t maxHoldUs);
+    void tickLooks(int64_t fleetNowUs, bool synced, int64_t maxHoldUs, bool waitLocal = true);
 
     /// The control `param` names when a group may set it (the trust boundary above), its module written to `module` and its name to `control`; null otherwise.
     static const ControlDescriptor* shareable(const char* param, char (&module)[24], const char*& control);
@@ -135,6 +139,7 @@ private:
         char     param[kParamLen] = {};
         int32_t  value = 0;
         Stamp    stamp{};
+        bool     pending = false;
     };
     /// One group's last look, whole or filling in.
     struct Look {
@@ -150,6 +155,7 @@ private:
         int64_t  atUs = 0;       ///< the fleet time it applies at; 0 on completion
         char*    text = nullptr; ///< the document, size bytes and a terminator, on the heap
         bool     applied = false;
+        uint32_t localId = 0;   ///< the originating pad, zero on a receiver
     };
 
     Value* find(uint32_t group, const char* param);

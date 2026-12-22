@@ -11,6 +11,7 @@
 #include "core/system/DeviceGroup.h"
 #include "core/system/DeviceGroupSync.h"
 #include "core/system/Devices.h"
+#include "core/system/DevicesModule.h"
 #include "core/util/ClockSync.h"
 #include "core/util/fnv.h"
 #include "platform/platform_clock.h"   // setTestNowMs, millis, uptimeUs
@@ -644,4 +645,104 @@ TEST_CASE("a timed change waits for its moment on a member on the fleet clock; o
         CHECK(m.lamp->speed == 43);
         sync.close();
     }
+}
+
+namespace {
+struct Wall : LookCase {
+    DevicesModule discovery;
+    OnFleetClock fleet;
+    Wall() {
+        discovery.prepare();
+        m.devices->setPlace({0, 0, 0, 128, 64, 1});
+        uint32_t row = 0;
+        REQUIRE(m.group->addListRow(row));
+        REQUIRE(m.group->setListRowField(row, "mac", R"({"value":"10:20:30:40:50:60"})"));
+        const uint8_t ip[] = {192, 0, 2, 61}, mac[] = {16, 32, 48, 64, 80, 96};
+        uint8_t pkt[WledPacket::kSizeWithMac];
+        WledPacket::build(pkt, ip, "right", 32, true);
+        WledPacket::stampMarker(pkt);
+        discovery.injectPacketForTest(pkt, WledPacket::stampTail(pkt, 8080, mac), ip);
+        REQUIRE(discovery.present(mac));
+        uint8_t msg[96];
+        osc::Writer w(msg, sizeof(msg), DeviceGroupSync::kPlaceAddress, ",siiiiii");
+        w.str("102030405060");
+        for (int v : {128, 0, 0, 128, 64, 1}) w.i32(v);
+        sync.handle(*m.devices, msg, w.size());
+        sync.sent.clear();
+    }
+    void after(int ms) { platform::setTestNowMs(1000 + ms); sync.receive(*m.devices); }
+};
+}
+
+TEST_CASE("SuperSync shows a fader immediately and plays both moves on the wall clock, including a direct return to the original value") {
+    Wall t; auto& m = t.m;
+    REQUIRE(m.scheduler.setControl("Control", "fader1", R"({"value":77})") == Scheduler::SetControlResult::Ok);
+    m.control->followTargets();
+    CHECK(m.control->value(SurfaceControl::Fader, 0) == 77);
+    CHECK(m.lamp->brightness == 10);
+    t.after(40);
+    m.scheduler.setControl("Lamp", "brightness", R"({"value":10})");
+    t.after(99);  CHECK(m.lamp->brightness == 10);
+    t.after(100); CHECK(m.lamp->brightness == 77);
+    t.after(140); CHECK(m.lamp->brightness == 10);
+    CHECK(t.sync.sent.size() == 2);
+}
+
+TEST_CASE("SuperSync follows encoder turns, skips unmapped edits and releases queued input on loss of the clock") {
+    Wall t; auto& m = t.m;
+    m.scheduler.setControl("Control", "encoder1Target", R"({"value":"Lamp.brightness"})");
+    m.control->turn(0, 5);
+    m.control->turn(0, 3);
+    m.control->mirrorToSurfaces();
+    CHECK(m.control->value(SurfaceControl::Encoder, 0) == 18);
+    CHECK(m.lamp->brightness == 10);
+    m.scheduler.setControl("Lamp", "speed", R"({"value":88})");
+    CHECK(m.lamp->speed == 88);
+    CHECK(m.scheduler.setControl("Lamp", "brightness", R"({"value":300})") == Scheduler::SetControlResult::OutOfRange);
+    FleetTime::reset();
+    t.after(20);
+    CHECK(m.lamp->brightness == 18);
+}
+
+TEST_CASE("SuperSync waits only for a present wall peer and a newer remote writer cancels local playback") {
+    Wall t; auto& m = t.m;
+    SUBCASE("no local place") { m.devices->setPlace({}); }
+    SUBCASE("the peer has gone quiet") { t.after(59000); }
+    SUBCASE("newer remote stamp") {
+        m.scheduler.setControl("Lamp", "brightness", R"({"value":81})");
+        const auto msg = valuesMessage(m.id(), "Lamp.brightness", 22, uint64_t{5000} << 16);
+        t.sync.handle(*m.devices, msg.data(), msg.size());
+        t.after(150);
+        CHECK(m.lamp->brightness == 22);
+        m.control->mirrorToSurfaces();
+        CHECK(t.sync.sent.size() == 1);
+        return;
+    }
+    m.scheduler.setControl("Lamp", "brightness", R"({"value":81})");
+    CHECK(m.lamp->brightness == 81);
+}
+
+TEST_CASE("SuperSync sends a saved look immediately and lights the latest pad only at the scheduled frame boundary") {
+    PresetFile first("first", R"({"Effects":{"speed":32}})"), last("last", R"({"Effects":{"speed":77}})");
+    Wall t; auto& m = t.m;
+    m.lamp->setName("Effects");
+    m.scheduler.setControl("Control", "fader1Target", R"({"value":"Effects.speed"})");
+    m.control->mirrorToSurfaces();
+    REQUIRE(m.control->applyLookByName("first"));
+    t.after(40);
+    REQUIRE(m.control->applyLookByName("last"));
+    CHECK(t.sync.to(SharedControls::kChunkAddress).size() == 2);
+    t.after(100); m.scheduler.preparePending();
+    CHECK(m.lamp->speed == 1);
+    t.after(140);
+    CHECK(m.lamp->speed == 1);
+    CHECK(std::string(m.control->currentLook()).empty());
+    m.scheduler.preparePending();
+    CHECK(m.lamp->speed == 77);
+    CHECK(std::string(m.control->currentLook()) == "last");
+    CHECK(t.sync.to(SharedControls::kChunkAddress).size() == 2);
+    REQUIRE(m.control->applyLookByName("first", StateSource::Live));
+    CHECK(m.lamp->speed == 32);
+    m.control->mirrorToSurfaces();
+    CHECK(t.sync.sent.size() == 2);
 }
