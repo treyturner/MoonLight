@@ -155,7 +155,7 @@ private:
     /// Send one change of `param` to every group held.
     void shareValue(const char* param, int32_t value);
     void sendSample(const char* id, const char* param, int64_t atUs);
-    void applied(const char* module, const char* name, Scheduler::Write mode) override;
+    void applied(const char* module, const char* name, const Scheduler::Write& mode) override;
     void discardMoves(const char* param);
     uint8_t nextMove(const char* param);
     void updateBaseline(const char* param, int32_t value);

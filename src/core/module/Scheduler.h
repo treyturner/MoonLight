@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/module/MoonModule.h"
+#include "core/util/Hlc.h"   // Stamp: carry the original order through the frame boundary
 #include "core/module/StateDocument.h"   // what a live document's apply answers
 #include "platform/platform_heap.h"   // alloc
 
@@ -97,7 +98,15 @@ public:
     void preparePending();
 
     /// Local input may wait. Documents, shared looks and individual samples already playing apply in place.
-    enum class Write : uint8_t { Input, Document, Look, TimedLook, Playback };
+    struct Write {
+        enum Kind : uint8_t { Input, Document, Look, TimedLook, Playback };
+        Kind kind;        ///< How this control reached the scheduler
+        uint32_t group;   ///< A shared document's group
+        Stamp stamp;      ///< Its original ordering, also for controls declared at prepare
+
+        /// Copy the context with the document, since a later look can replace the sender's buffer.
+        constexpr Write(Kind k = Input, uint32_t g = 0, Stamp s = {}) : kind(k), group(g), stamp(s) {}
+    };
 
     /// What a document queued for the frame boundary reports, with the tag its caller gave.
     using BoundaryDone = void (*)(uintptr_t tag, const StateDocumentResult& result);
@@ -176,7 +185,7 @@ public:
         /// Accept a configured change for later playback, or leave it to setControl.
         virtual bool defer(const char* module, const ControlDescriptor& c, const char* json) = 0;
         /// Observe a validated write, including one that supersedes a queued sample.
-        virtual void applied(const char* module, const char* name, Write mode) = 0;
+        virtual void applied(const char* module, const char* name, const Write& mode) = 0;
         /// Read the latest input while playback is pending.
         virtual bool requested(const char* module, const char* name, int32_t& value) const = 0;
         /// Take a saved effects preset for playback at a frame boundary.

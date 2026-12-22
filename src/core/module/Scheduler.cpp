@@ -412,7 +412,7 @@ Scheduler::SetControlResult Scheduler::setControl(const char* moduleName,
         auto& c = ctrls[i];
         if (std::strcmp(c.name, controlName) != 0) continue;
 
-        if (timing && !liveWrite_ && mode_ == Write::Input && timing->defer(moduleName, c, valueJson)) return SetControlResult::Ok;
+        if (timing && !liveWrite_ && mode_.kind == Write::Input && timing->defer(moduleName, c, valueJson)) return SetControlResult::Ok;
 
         // Per-type parse, validate and apply live in Control.cpp; a non-Ok result leaves the storage untouched.
         switch (applyControlValue(c, valueJson, "value")) {

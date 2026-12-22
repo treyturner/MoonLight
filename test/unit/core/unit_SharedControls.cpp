@@ -810,9 +810,16 @@ TEST_CASE("SuperSync applies a script's newly declared control at the look bound
     m.scheduler.setControl("Control", "fader1Target", R"({"value":"Effects.late"})");
     REQUIRE(m.control->applyLookByName("script"));
     t.after(100);
+    uint8_t expected = 72;
+    SUBCASE("the document supplies the initial value") {}
+    SUBCASE("a newer value arrived while the script control was still absent") {
+        const auto move = valuesMessage(m.id(), "Effects.late", 91, uint64_t{5000} << 16);
+        t.sync.handle(*m.devices, move.data(), move.size());
+        expected = 91;
+    }
     m.scheduler.preparePending();
     REQUIRE(script->compiled);
-    CHECK(script->late == 72);
+    CHECK(script->late == expected);
     m.control->mirrorToSurfaces();
     t.after(120);
     CHECK(t.sync.sent.size() == 1);
@@ -909,4 +916,79 @@ TEST_CASE("a full receiver waits for the scheduled samples and picks up the late
     const auto repeat = valuesMessage(m.id(), "Lamp.brightness", 40 + DeviceGroupSync::kHeld, uint64_t{5000 + DeviceGroupSync::kHeld} << 16);
     t.sync.handle(*m.devices, repeat.data(), repeat.size());
     CHECK(m.lamp->brightness == 40 + DeviceGroupSync::kHeld);
+}
+
+TEST_CASE("a repaired look respects newer values, including ones received before the missing chunk") {
+    LookCase t;
+    auto& m = t.m;
+    m.scheduler.setControl("Control", "fader1Target", R"({"value":"Lamp.speed"})");
+    const uint64_t stamp = uint64_t{5000} << 16;
+    std::string doc = R"({"Lamp":{"speed":25,"brightness":65}})";
+    doc.resize(SharedControls::kChunkBytes + 1, ' ');
+    t.hear("slow", stamp, doc, {0});
+    const auto fast = valuesMessage(m.id(), "Lamp.speed", 90, stamp + 1);
+    const auto dim = valuesMessage(m.id(), "Lamp.brightness", 30, stamp - 1);
+    m.control->mirrorToSurfaces();
+    t.sync.sent.clear();
+    t.sync.handle(*m.devices, fast.data(), fast.size());
+    t.sync.handle(*m.devices, dim.data(), dim.size());
+    REQUIRE(m.lamp->speed == 90);
+    t.hear("slow", stamp, doc, {1});
+    settleLook(t.sync, m);
+    CHECK(m.lamp->brightness == 65);
+    CHECK(m.lamp->speed == 90);
+    m.control->mirrorToSurfaces();
+    CHECK(t.sync.to(SharedControls::kValuesAddress).empty());
+    t.sync.handle(*m.devices, fast.data(), fast.size());
+    CHECK(m.lamp->speed == 90);
+    CHECK(m.control->value(SurfaceControl::Fader, 0) == 90);
+}
+
+TEST_CASE("a live playlist changes only the local output and leaves the group's digest and repeats intact") {
+    PresetFile preset("dim", R"({"Effects":{"brightness":25}})");
+    LookCase t;
+    auto& m = t.m;
+    m.lamp->setName("Effects");
+    m.scheduler.setControl("Control", "fader1Target", R"({"value":"Effects.brightness"})");
+    m.control->mirrorToSurfaces();
+    SharedControls peer(*m.devices);
+    const uint32_t group = SharedControls::keyOf(m.id());
+    REQUIRE(peer.setLocal(group, "Effects.brightness", 90, Stamp{uint64_t{5000} << 16, 7}));
+    uint8_t packet[256];
+    uint16_t from = 0;
+    const size_t n = peer.writeValues(packet, sizeof(packet), m.id(), from);
+    t.sync.handle(*m.devices, packet, n);
+    REQUIRE(m.lamp->brightness == 90);
+    REQUIRE(m.control->applyLookByName("dim", StateSource::Live));
+    t.sync.handle(*m.devices, packet, n);
+    CHECK(m.lamp->brightness == 25);
+    t.sync.sent.clear();
+    m.group->hearInconsistent();
+    m.group->tick1s();
+    t.sync.tick(*m.devices, m.saved, sizeof(m.saved));
+    const auto repeats = t.sync.to(SharedControls::kValuesAddress);
+    REQUIRE(repeats.size() == 1);
+    osc::Reader r(repeats[0].data(), repeats[0].size(), SharedControls::kValuesAddress);
+    r.str();
+    CHECK(r.i32() == peer.digest(group));
+    REQUIRE(r.more());
+    CHECK(repeats[0] == std::vector<uint8_t>(packet, packet + n));
+}
+
+TEST_CASE("a repeat arriving after a newer look restores only controls outside the look") {
+    LookCase t;
+    auto& m = t.m;
+    const uint64_t stamp = uint64_t{5000} << 16;
+    t.hear("slow", stamp, R"({"Lamp":{"speed":25}})", {0});
+    settleLook(t.sync, m);
+    REQUIRE(m.lamp->speed == 25);
+    const auto old = valuesMessage(m.id(), "Lamp.speed", 90, stamp - 1);
+    const auto other = valuesMessage(m.id(), "Lamp.brightness", 40, stamp - 1);
+    t.sync.handle(*m.devices, old.data(), old.size());
+    t.sync.handle(*m.devices, other.data(), other.size());
+    CHECK(m.lamp->speed == 25);
+    CHECK(m.lamp->brightness == 40);
+    const auto newer = valuesMessage(m.id(), "Lamp.speed", 77, stamp + 1);
+    t.sync.handle(*m.devices, newer.data(), newer.size());
+    CHECK(m.lamp->speed == 77);
 }

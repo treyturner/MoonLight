@@ -80,8 +80,8 @@ public:
     bool pending(const char* param, int32_t& value) const;
     /// Apply one queued sample and release the last one for periodic sharing.
     void play(const char* param, int32_t value, const Stamp& stamp);
-    /// Retire the previous value of a control supplied by a look.
-    void overrideFromLook(const char* param);
+    /// Resolve a control supplied by a look before the module reacts to it.
+    void overrideFromLook(const char* param, const Scheduler::Write& mode);
     /// Whether any group holds `value` for `param`: a value a group set here, which is not sent back.
     bool holds(const char* param, int32_t value) const;
     /// Write group `groupId`'s values from `from` into one message, `from` moved past them; only `param` when it is given.
@@ -142,7 +142,7 @@ private:
         int32_t  value = 0;
         Stamp    stamp{};
         bool     pending = false;
-        bool     superseded = false;   ///< a look replaced this value, only its stamp remains relevant
+        bool     superseded = false;   ///< local echo suppression only, independent of the replicated record
     };
     /// One group's last look, whole or filling in.
     struct Look {
@@ -158,9 +158,11 @@ private:
         int64_t  atUs = 0;       ///< the fleet time it applies at; 0 on completion
         char*    text = nullptr; ///< the document, size bytes and a terminator, on the heap
         bool     applied = false;
+        bool     rejected = false;   ///< a refused document has no authority over incoming values
         uint32_t localId = 0;   ///< the originating pad, zero on a receiver
     };
 
+    static void restoreValue(Value& v);
     Value* find(uint32_t group, const char* param);
     /// Group `group`'s value with the oldest stamp, and how many values it holds; null when none.
     Value* oldest(uint32_t group, uint16_t& count);
@@ -195,7 +197,8 @@ private:
     static uint8_t chunksOf(uint32_t size) { return static_cast<uint8_t>((size + kChunkBytes - 1) / kChunkBytes); }
     static uint32_t allOf(uint32_t size) { const uint8_t n = chunksOf(size); return n >= 32 ? ~0u : (1u << n) - 1u; }
     /// Merge one received value: held when newer, applied by name.
-    void mergeOne(uint32_t group, const char* param, int32_t value, const Stamp& s);
+    void mergeOne(uint32_t group, const char* param, int32_t value, const Stamp& s, json::JsonDoc& doc);
+    bool coveredByLook(const Value& v, json::JsonDoc& doc);
     /// Set `param` ("Module.control") to `value` through the control path, as a click does.
     static void apply(const char* param, int32_t value);
     /// This device's offset in kSpreadMs, from its MAC: different per member, the same each time.

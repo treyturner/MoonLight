@@ -85,6 +85,22 @@ bool effectsOnly(const char* text) {
     return true;
 }
 
+void valueBody(char (&body)[32], ControlType type, int32_t value) {
+    if (type == ControlType::Bool) mm::formatTo(body, sizeof(body), "{\"value\":%s}", value ? "true" : "false");
+    else mm::formatTo(body, sizeof(body), "{\"value\":%ld}", static_cast<long>(value));
+}
+
+/// Look up a parameter by the same module and control names the shared messages use.
+bool namesControl(const json::JsonDoc& doc, const char* param) {
+    char module[24];
+    const char* control = ControlModule::splitTarget(param, module);
+    for (int i = 0; i < doc.count; i++) {
+        const auto* n = doc.node(i);
+        if (n->key && std::strcmp(n->key, module) == 0 && json::member(doc, n, control)) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 const ControlDescriptor* SharedControls::shareable(const char* param, char (&module)[24], const char*& control) {
@@ -190,15 +206,31 @@ void SharedControls::play(const char* param, int32_t value, const Stamp& stamp) 
     if (ours) apply(param, value);
 }
 
-void SharedControls::overrideFromLook(const char* param) {
-    // Retire the old value but keep its stamp to reject delayed copies. The look
-    // travels as a document with its own stamp.
+void SharedControls::overrideFromLook(const char* param, const Scheduler::Write& mode) {
+    // A local playlist affects the output only. A shared look competes with values from its own group.
+    const bool timed = mode.kind == Scheduler::Write::TimedLook;
     for (uint16_t i = 0; i < valueCount_; i++) {
         auto& v = values_[i];
         if (std::strcmp(v.param, param) != 0) continue;
+        if (timed && v.group != mode.group) continue;
+        if (timed && v.stamp.newerThan(mode.stamp)) {
+            if (!v.pending) restoreValue(v);
+            continue;   // a later move still in flight plays at its own deadline
+        }
         v.pending = false;
         v.superseded = true;
     }
+}
+
+void SharedControls::restoreValue(Value& v) {
+    // The scheduler has just written the look's field. Validate the winner against the
+    // current descriptor before the single reaction, even for a newly compiled script.
+    char module[24], body[32];
+    const char* control = nullptr;
+    const auto* c = shareable(v.param, module, control);
+    if (!c) return;
+    valueBody(body, c->type, v.value);
+    v.superseded = applyControlValue(*c, body, "value") != ApplyResult::Ok;
 }
 
 bool SharedControls::holds(const char* param, int32_t value) const {
@@ -212,7 +244,7 @@ uint32_t SharedControls::digest(uint32_t group) const {
     uint32_t d = 0;
     for (uint16_t i = 0; i < valueCount_; i++) {
         const Value& v = values_[i];
-        if (v.group != group || v.superseded) continue;
+        if (v.group != group) continue;
         const uint32_t stampBits = static_cast<uint32_t>(v.stamp.hlc) ^ static_cast<uint32_t>(v.stamp.hlc >> 32) ^ v.stamp.writer;
         d ^= fnv1a(v.param, std::strlen(v.param)) ^ static_cast<uint32_t>(v.value) * 2654435761u ^ stampBits;
     }
@@ -226,7 +258,7 @@ size_t SharedControls::writeValues(uint8_t* out, size_t cap, const char* groupId
     uint8_t n = 0;
     for (; from < valueCount_ && n < kPerMessage; from++) {
         const Value& v = values_[from];
-        if (v.group == group && !v.superseded && (param ? std::strcmp(v.param, param) == 0 : !v.pending)) picked[n++] = from;
+        if (v.group == group && (param ? std::strcmp(v.param, param) == 0 : !v.pending)) picked[n++] = from;
     }
     char tags[4 + 4 * kPerMessage] = ",si";
     for (uint8_t k = 0; k < n; k++) std::strcat(tags, "sihi");
@@ -245,6 +277,7 @@ size_t SharedControls::writeValues(uint8_t* out, size_t cap, const char* groupId
 
 bool SharedControls::mergeValues(osc::Reader& r, uint32_t group, Hlc* clock) {
     const uint32_t senderDigest = r.i32();
+    json::JsonDoc doc;   // parsed lazily, at most once per values message
     for (uint8_t n = 0; n < kPerMessage && r.more(); n++) {   // the bound a sender writes, so a crafted message sets no more
         const char* param = r.str();
         const auto value = static_cast<int32_t>(r.i32());
@@ -252,12 +285,20 @@ bool SharedControls::mergeValues(osc::Reader& r, uint32_t group, Hlc* clock) {
         if (!r.ok()) return true;   // a malformed message stops the merge where it breaks, and asks for no repeat
         if (!s.valid() || !validParam(param)) continue;
         if (clock) clock->observe(s.hlc);
-        mergeOne(group, param, value, s);
+        mergeOne(group, param, value, s, doc);
     }
     return digest(group) == senderDigest;
 }
 
-void SharedControls::mergeOne(uint32_t group, const char* param, int32_t value, const Stamp& s) {
+bool SharedControls::coveredByLook(const Value& v, json::JsonDoc& doc) {
+    // On a restart the look can also arrive first. Only fields actually named by it take precedence.
+    const Look* l = lookOf(v.group, false);
+    if (!l || !l->applied || l->rejected || !l->stamp.newerThan(v.stamp)) return false;
+    if (!doc.rootNode() && !json::parse(l->text, doc)) return false;
+    return namesControl(doc, v.param);
+}
+
+void SharedControls::mergeOne(uint32_t group, const char* param, int32_t value, const Stamp& s, json::JsonDoc& doc) {
     Value* v = find(group, param);
     if (v && !s.newerThan(v->stamp)) return;   // ours is as new or newer: last writer wins
     if (!v) v = add(group, param, s);
@@ -268,8 +309,8 @@ void SharedControls::mergeOne(uint32_t group, const char* param, int32_t value, 
         if (values_[i].pending && s.newerThan(values_[i].stamp) && std::strcmp(values_[i].param, param) == 0)
             values_[i].pending = false;
     v->pending = false;
-    v->superseded = false;
-    apply(param, value);
+    v->superseded = coveredByLook(*v, doc);
+    if (!v->superseded) apply(param, value);
 }
 
 void SharedControls::apply(const char* param, int32_t value) {
@@ -281,8 +322,7 @@ void SharedControls::apply(const char* param, int32_t value) {
     int32_t current = 0;
     if (sched->getControlWide(module, control, current) && current == value) return;
     char body[32];
-    if (c->type == ControlType::Bool) mm::formatTo(body, sizeof(body), "{\"value\":%s}", value ? "true" : "false");
-    else mm::formatTo(body, sizeof(body), "{\"value\":%ld}", static_cast<long>(value));
+    valueBody(body, c->type, value);
     Scheduler::Immediate scope(*sched, Scheduler::Write::Playback);
     sched->setControl(module, control, body);
 }
@@ -442,6 +482,7 @@ void SharedControls::fill(Look& l, uint32_t index, const uint8_t* data, size_t n
     if (fnv1a(l.text, l.size) == l.digest) {   // whole: tickLooks applies it at its time, unless it reaches past the effects
         if (effectsOnly(l.text)) return;
         mm::formatTo(lookNote_, sizeof(lookNote_), "look %s sets more than effects", l.name);
+        l.rejected = true;
         l.applied = true;   // held unapplied, so the members' digests agree
         return;
     }
@@ -502,7 +543,8 @@ void SharedControls::tickLooks(int64_t fleetNowUs, bool synced, int64_t maxHoldU
         if (!copy) continue;
         std::memcpy(copy, l.text, l.size + 1);
         // Applied as the maker applied it, so it saves here too and the group comes back from a power cycle on it.
-        if (!sched->applyAtFrameBoundary(copy, ControlModule::finishLook, l.localId, StateSource::Request, Scheduler::Write::TimedLook)) { platform::free(copy); continue; }   // the next read tries again
+        const Scheduler::Write mode{Scheduler::Write::TimedLook, l.group, l.stamp};
+        if (!sched->applyAtFrameBoundary(copy, ControlModule::finishLook, l.localId, StateSource::Request, mode)) { platform::free(copy); continue; }   // the next read tries again
         l.applied = true;
         lookNote_[0] = 0;
     }

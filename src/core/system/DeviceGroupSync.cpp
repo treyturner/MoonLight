@@ -408,24 +408,19 @@ void DeviceGroupSync::discardMoves(const char* param) {
     moveCount_ = kept;
 }
 
-void DeviceGroupSync::applied(const char* module, const char* name, Scheduler::Write mode) {
+void DeviceGroupSync::applied(const char* module, const char* name, const Scheduler::Write& mode) {
     using Write = Scheduler::Write;
-    const bool local = mode == Write::Input || mode == Write::Document;
+    const bool local = mode.kind == Write::Input || mode.kind == Write::Document;
     if (local && !moveCount_) return;
     char param[SharedControls::kParamLen];
     mm::formatTo(param, sizeof(param), "%s.%s", module, name);
-    int32_t value = 0, requestedValue = 0;
+    int32_t value = 0;
+    if (local && !shared_.pending(param, value)) return;   // the next surface pass shares this input
+    if (mode.kind == Write::Look || mode.kind == Write::TimedLook) shared_.overrideFromLook(param, mode);
     if (!Scheduler::instance()->getControlWide(module, name, value)) return;
-    // Due moves played before a timed look reached this boundary. Later moves still belong to the next frames.
-    if (shared_.pending(param, requestedValue)) {
-        if (local || mode == Write::Look) {
-            discardMoves(param);
-            shareValue(param, value);   // supersede sent samples even on a return to the displayed value
-        }
-    } else if (local) {
-        return;   // the next surface pass shares this input
-    } else if (mode != Write::Playback) {
-        shared_.overrideFromLook(param);
+    if (local) {
+        discardMoves(param);
+        shareValue(param, value);   // supersede sent samples even on a return to the displayed value
     }
     updateBaseline(param, value);
 }
