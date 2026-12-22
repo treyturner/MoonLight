@@ -96,10 +96,13 @@ public:
     /// Run what was asked for since the last frame, at the frame boundary: the calls, the queued documents, then the rebuild of the tree or the subtrees.
     void preparePending();
 
+    /// Local input may wait. Documents, shared looks and individual samples already playing apply in place.
+    enum class Write : uint8_t { Input, Document, Look, TimedLook, Playback };
+
     /// What a document queued for the frame boundary reports, with the tag its caller gave.
     using BoundaryDone = void (*)(uintptr_t tag, const StateDocumentResult& result);
     /// Apply a state document at the next frame boundary, where no module is mid-tick, as a live source unless `source` says otherwise. The queue frees `text`, from platform::alloc; false when full, the text then still the caller's.
-    bool applyAtFrameBoundary(char* text, BoundaryDone done = nullptr, uintptr_t tag = 0, StateSource source = StateSource::Live);
+    bool applyAtFrameBoundary(char* text, BoundaryDone done = nullptr, uintptr_t tag = 0, StateSource source = StateSource::Live, Write mode = Write::Document);
     /// Apply the documents queued for the frame boundary, in the order they came.
     void applyPendingAtBoundary();
     /// Work a module's tick asks for and may not do itself.
@@ -172,6 +175,8 @@ public:
         virtual ~Timing() = default;
         /// Accept a configured change for later playback, or leave it to setControl.
         virtual bool defer(const char* module, const ControlDescriptor& c, const char* json) = 0;
+        /// Observe a validated write, including one that supersedes a queued sample.
+        virtual void applied(const char* module, const char* name, Write mode) = 0;
         /// Read the latest input while playback is pending.
         virtual bool requested(const char* module, const char* name, int32_t& value) const = 0;
         /// Take a saved effects preset for playback at a frame boundary.
@@ -179,16 +184,16 @@ public:
     };
     /// The active timing service, detached when it closes.
     Timing* timing = nullptr;
-    /// Whether a scheduled change is being applied, so surfaces can suppress echoes.
-    bool applyingNow() const { return immediate_; }
+    /// A script control declared later inherits the document's mode.
+    Write writeMode() const { return mode_; }
     /// Keep a document or an incoming change atomic, including writes made by its reactions.
     struct Immediate {
         Scheduler& s;   ///< Scheduler handling this write
-        bool was;       ///< Previous scope
+        Write was;      ///< Previous scope
         /// Apply this change and its nested writes together.
-        explicit Immediate(Scheduler& scheduler) : s(scheduler), was(s.immediate_) { s.immediate_ = true; }
+        explicit Immediate(Scheduler& scheduler, Write mode) : s(scheduler), was(s.mode_) { s.mode_ = mode; }
         /// Restore the timing of the enclosing write.
-        ~Immediate() { s.immediate_ = was; }
+        ~Immediate() { s.mode_ = was; }
     };
 
     /// Set one control by module and control name, applying the whole control-change reaction: @xref{driving-one-control-from-anywhere}.
@@ -224,9 +229,9 @@ private:
     std::atomic<bool> demandOverflow_{false};
     /// A live write is under way, so a write it makes in turn, a slot driving its target, is live too and saves nothing.
     bool liveWrite_ = false;
-    bool immediate_ = false;
+    Write mode_ = Write::Input;
     /// Documents waiting for the frame boundary, from the loop's own task only: a show builds a look in one or two, a group member takes one.
-    struct PendingAtBoundary { char* text = nullptr; BoundaryDone done = nullptr; uintptr_t tag = 0; StateSource source = StateSource::Live; };
+    struct PendingAtBoundary { char* text = nullptr; BoundaryDone done = nullptr; uintptr_t tag = 0; StateSource source = StateSource::Live; Write mode = Write::Document; };
     std::array<PendingAtBoundary, 4> pendingAtBoundary_{};
     /// Calls waiting for the frame boundary, from the loop's own task only.
     struct CallAtBoundary { BoundaryCall fn = nullptr; MoonModule* m = nullptr; };

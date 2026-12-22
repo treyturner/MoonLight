@@ -169,6 +169,7 @@ bool SharedControls::setLocal(uint32_t group, const char* param, int32_t value, 
     v->value = value;
     v->stamp = s;
     v->pending = pending;
+    v->superseded = false;
     return true;
 }
 
@@ -189,9 +190,20 @@ void SharedControls::play(const char* param, int32_t value, const Stamp& stamp) 
     if (ours) apply(param, value);
 }
 
+void SharedControls::overrideFromLook(const char* param) {
+    // Retire the old value but keep its stamp to reject delayed copies. The look
+    // travels as a document with its own stamp.
+    for (uint16_t i = 0; i < valueCount_; i++) {
+        auto& v = values_[i];
+        if (std::strcmp(v.param, param) != 0) continue;
+        v.pending = false;
+        v.superseded = true;
+    }
+}
+
 bool SharedControls::holds(const char* param, int32_t value) const {
     for (uint16_t i = 0; i < valueCount_; i++)
-        if (values_[i].value == value && std::strcmp(values_[i].param, param) == 0) return true;
+        if (!values_[i].superseded && values_[i].value == value && std::strcmp(values_[i].param, param) == 0) return true;
     return false;
 }
 
@@ -200,7 +212,7 @@ uint32_t SharedControls::digest(uint32_t group) const {
     uint32_t d = 0;
     for (uint16_t i = 0; i < valueCount_; i++) {
         const Value& v = values_[i];
-        if (v.group != group) continue;
+        if (v.group != group || v.superseded) continue;
         const uint32_t stampBits = static_cast<uint32_t>(v.stamp.hlc) ^ static_cast<uint32_t>(v.stamp.hlc >> 32) ^ v.stamp.writer;
         d ^= fnv1a(v.param, std::strlen(v.param)) ^ static_cast<uint32_t>(v.value) * 2654435761u ^ stampBits;
     }
@@ -214,7 +226,7 @@ size_t SharedControls::writeValues(uint8_t* out, size_t cap, const char* groupId
     uint8_t n = 0;
     for (; from < valueCount_ && n < kPerMessage; from++) {
         const Value& v = values_[from];
-        if (v.group == group && (param ? std::strcmp(v.param, param) == 0 : !v.pending)) picked[n++] = from;
+        if (v.group == group && !v.superseded && (param ? std::strcmp(v.param, param) == 0 : !v.pending)) picked[n++] = from;
     }
     char tags[4 + 4 * kPerMessage] = ",si";
     for (uint8_t k = 0; k < n; k++) std::strcat(tags, "sihi");
@@ -256,6 +268,7 @@ void SharedControls::mergeOne(uint32_t group, const char* param, int32_t value, 
         if (values_[i].pending && s.newerThan(values_[i].stamp) && std::strcmp(values_[i].param, param) == 0)
             values_[i].pending = false;
     v->pending = false;
+    v->superseded = false;
     apply(param, value);
 }
 
@@ -270,7 +283,7 @@ void SharedControls::apply(const char* param, int32_t value) {
     char body[32];
     if (c->type == ControlType::Bool) mm::formatTo(body, sizeof(body), "{\"value\":%s}", value ? "true" : "false");
     else mm::formatTo(body, sizeof(body), "{\"value\":%ld}", static_cast<long>(value));
-    Scheduler::Immediate scope(*sched);
+    Scheduler::Immediate scope(*sched, Scheduler::Write::Playback);
     sched->setControl(module, control, body);
 }
 
@@ -489,7 +502,7 @@ void SharedControls::tickLooks(int64_t fleetNowUs, bool synced, int64_t maxHoldU
         if (!copy) continue;
         std::memcpy(copy, l.text, l.size + 1);
         // Applied as the maker applied it, so it saves here too and the group comes back from a power cycle on it.
-        if (!sched->applyAtFrameBoundary(copy, ControlModule::finishLook, l.localId, StateSource::Request)) { platform::free(copy); continue; }   // the next read tries again
+        if (!sched->applyAtFrameBoundary(copy, ControlModule::finishLook, l.localId, StateSource::Request, Scheduler::Write::TimedLook)) { platform::free(copy); continue; }   // the next read tries again
         l.applied = true;
         lookNote_[0] = 0;
     }

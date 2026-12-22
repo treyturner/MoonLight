@@ -1351,7 +1351,7 @@ private:
             platform::free(body);
             return true;
         }
-        Scheduler::Immediate scope(*sched);
+        Scheduler::Immediate scope(*sched, lookOnly ? Scheduler::Write::Look : Scheduler::Write::Document);
         const uint32_t applyAt = platform::micros();
         const StateDocumentResult r = applyStateDocument(*sched, body, source);
         platform::free(body);

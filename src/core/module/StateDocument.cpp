@@ -28,6 +28,7 @@ struct Deferred {
     char module[MoonModule::kNameLen];
     char key[32];
     char* valueJson;   // `{"value":...}`, on the heap
+    Scheduler::Write mode;
     StateSource source;   // the document's, so the write replays as the document would have made it
 };
 constexpr uint8_t kMaxDeferred = 64;   // far past a script's controls; more is refused by name rather than dropped
@@ -56,7 +57,7 @@ void dropDeferredSince(uint8_t from, StateDocumentResult& r) {
     releaseDeferredTable();
 }
 
-bool defer(const char* module, const char* key, const char* valueJson, StateSource source) {
+bool defer(const char* module, const char* key, const char* valueJson, StateSource source, Scheduler::Write mode) {
     if (g_deferredCount >= kMaxDeferred) return false;
     if (!g_deferred && !(g_deferred = static_cast<Deferred*>(platform::alloc(sizeof(Deferred) * kMaxDeferred)))) return false;
     const size_t n = std::strlen(valueJson) + 1;
@@ -68,6 +69,7 @@ bool defer(const char* module, const char* key, const char* valueJson, StateSour
     std::snprintf(d.key, sizeof(d.key), "%s", key);
     d.valueJson = copy;
     d.source = source;
+    d.mode = mode;
     return true;
 }
 
@@ -428,7 +430,7 @@ struct Applier {
     }
 
     bool deferControl(MoonModule* m, const char* key, const char* valueJson) {
-        if (!defer(m->name(), key, valueJson, source)) return fail("too many controls wait for the rebuild");
+        if (!defer(m->name(), key, valueJson, source, s.writeMode())) return fail("too many controls wait for the rebuild");
         r.deferred++;
         return true;
     }
@@ -917,6 +919,7 @@ void applyDeferredControls(Scheduler& scheduler) {
             if (ok && changed) scheduler.reactToControlChange(m, d.key);
         } else {
             // A live document's write stays unsaved after the rebuild as it would have before it.
+            Scheduler::Immediate scope(scheduler, d.mode);
             ok = scheduler.setControl(d.module, d.key, d.valueJson, d.source == StateSource::Live) == Scheduler::SetControlResult::Ok;
         }
         if (!ok) std::printf("state document: %s.%s did not apply after the rebuild\n", d.module, d.key);

@@ -95,8 +95,8 @@ public:
     static constexpr int64_t kApplyLeadUs = 100000;
     /// The furthest ahead a change is held, ten leads; one stamped later, from a sender on another time or a crafted datagram, applies on arrival.
     static constexpr int64_t kMaxHoldUs = 10 * kApplyLeadUs;
-    /// How many timed changes a member holds at once; one more applies on arrival.
-    static constexpr uint8_t kHeld = 8;
+    /// Five 20 ms reads per lead, with room for several simultaneous faders and a read of jitter.
+    static constexpr uint8_t kHeld = 32;
 
 protected:
     /// Send one datagram to the groups' address, the seam a test captures.
@@ -153,7 +153,12 @@ private:
     /// Whether the parameter slot `slot` drives changed here, its value read into `value`.
     bool changedHere(uint8_t slot, const char* target, int32_t& value);
     /// Send one change of `param` to every group held.
-    bool shareValue(const char* param, int32_t value, int64_t atUs = 0, Stamp stamp = {});
+    void shareValue(const char* param, int32_t value);
+    void sendSample(const char* id, const char* param, int64_t atUs);
+    void applied(const char* module, const char* name, Scheduler::Write mode) override;
+    void discardMoves(const char* param);
+    uint8_t nextMove(const char* param);
+    void updateBaseline(const char* param, int32_t value);
     bool onWall() const;
     bool defer(const char* module, const ControlDescriptor& c, const char* json) override;
     bool requested(const char* module, const char* name, int32_t& value) const override;
@@ -181,9 +186,9 @@ private:
     ScratchBuffer<uint8_t> pending_;   ///< a definition or deletion the 20 ms read set aside for the tick
     /// A change that arrived ahead of its time.
     struct Held { int64_t atUs; uint16_t len; uint8_t msg[160]; };
-    ScratchBuffer<Held> held_;     ///< the changes waiting for their time, taken when the socket opens
+    ScratchBuffer<Held> held_;     ///< the changes waiting for their time, grown on demand
     uint8_t heldCount_ = 0;
-    struct Move { int64_t atUs; Stamp stamp; int32_t value; char param[SharedControls::kParamLen]; };
+    struct Move { int64_t atUs; Stamp stamp; int32_t value; char param[SharedControls::kParamLen]; bool sent; };
     ScratchBuffer<Move> moves_;   ///< local input has its own slots
     uint8_t moveCount_ = 0;
     size_t pendingLen_ = 0;

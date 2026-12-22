@@ -77,7 +77,7 @@ void DeviceGroupSync::receive(MoonModule& devices) {
 
 bool DeviceGroupSync::ensureOpen() {
     if (open_) return true;
-    if (!buf_.resize(kDatagram) || !pending_.resize(kDatagram) || !held_.resize(kHeld) || !sock_.open()) return false;
+    if (!buf_.resize(kDatagram) || !pending_.resize(kDatagram) || !sock_.open()) return false;
     if (!sock_.bind(kPort)) { sock_.close(); return false; }
     sock_.joinMulticast(kGroup);   // best-effort: a network that drops multicast still carries what each device sends itself
     open_ = true;
@@ -205,9 +205,11 @@ bool DeviceGroupSync::receiveShared(MoonModule& devices, const uint8_t* pkt, siz
     size_t msgLen = 0;
     if (!osc::readBundle(pkt, len, tag, msg, msgLen)) return handleShared(devices, pkt, len);
     const int64_t at = osc::usOfTimetag(tag);
-    // Held only on the fleet clock and only while there is room: otherwise now, as before the clock existed.
+    // Keep future values behind earlier samples even when the queue fills.
+    // The periodic snapshot repairs a dropped update after playback.
     const int64_t now = FleetTime::nowUs();
-    if (FleetTime::synced() && at > now && at - now <= kMaxHoldUs && heldCount_ < held_.count() && msgLen <= sizeof(Held::msg)) {
+    if (FleetTime::synced() && at > now && at - now <= kMaxHoldUs && msgLen <= sizeof(Held::msg)) {
+        if (heldCount_ == kHeld || !held_.ensure(heldCount_ + 1u)) return true;
         Held& h = held_[heldCount_++];
         h.atUs = at;
         h.len = static_cast<uint16_t>(msgLen);
@@ -331,7 +333,7 @@ bool DeviceGroupSync::changedHere(uint8_t slot, const char* target, int32_t& val
     if (!c || !sched || !sched->getControlWide(module, control, value)) { seen = SlotSeen{key, 0}; return false; }
     const bool moved = seen.target == key && seen.value != value;   // a slot pointed at another parameter re-reads its baseline
     seen = SlotSeen{key, value};
-    return moved && !sched->applyingNow() && !shared_.holds(target, value) && !shared_.pending(target, value);   // a value a group set is not sent on
+    return moved && !shared_.holds(target, value) && !shared_.pending(target, value);   // a value a group set is not sent on
 }
 
 void DeviceGroupSync::sendValue(SurfaceControl kind, uint8_t index, uint8_t) {
@@ -373,51 +375,98 @@ bool DeviceGroupSync::defer(const char* module, const ControlDescriptor& c, cons
     return true;
 }
 
-bool DeviceGroupSync::queueMove(const char* param, int32_t value) {
-    if (!moves_ && !moves_.resize(32)) return false;
-    const int64_t atUs = FleetTime::nowUs() + kApplyLeadUs;
-    // Collapse moves of this target in one read interval. At capacity replace its oldest sample or use the immediate path.
+uint8_t DeviceGroupSync::nextMove(const char* param) {
+    int32_t previous = 0;
+    if (!shared_.pending(param, previous)) discardMoves(param);   // a remote writer won the previous run
+    // Only the last sample per target between reads will travel or play.
     uint8_t i = 0;
-    for (; i < moveCount_; i++)
-        if ((moveCount_ == moves_.count() || moves_[i].atUs / 20000 == atUs / 20000)
-            && std::strcmp(moves_[i].param, param) == 0) break;
-    if (i == moves_.count()) return false;
+    while (i < moveCount_ && (moves_[i].sent || std::strcmp(moves_[i].param, param) != 0)) i++;
+    return i;
+}
+
+bool DeviceGroupSync::queueMove(const char* param, int32_t value) {
+    const uint8_t i = nextMove(param);
+    const int64_t atUs = FleetTime::nowUs() + kApplyLeadUs;
+    if (i == moveCount_ && (i == kHeld || !moves_.ensure(i + 1u))) return false;
     const Stamp stamp = stampNow(*devices_);
-    if (!shareValue(param, value, atUs, stamp)) return false;
-    if (i < moveCount_) std::memmove(moves_.data() + i, moves_.data() + i + 1, (--moveCount_ - i) * sizeof(Move));
-    Move& move = moves_[moveCount_++];
-    move = {atUs, stamp, value, {}};
+    bool staged = false;
+    forEachGroupId(*devices_, [&](const char* id) {
+        if (shared_.setLocal(SharedControls::keyOf(id), param, value, stamp, true)) staged = true;
+    });
+    if (!staged) return false;
+    if (i == moveCount_) moveCount_++;
+    Move& move = moves_[i];
+    move = {atUs, stamp, value, {}, false};
     mm::formatTo(move.param, sizeof(move.param), "%s", param);
     return true;
+}
+
+void DeviceGroupSync::discardMoves(const char* param) {
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < moveCount_; i++)
+        if (std::strcmp(moves_[i].param, param) != 0) moves_[kept++] = moves_[i];
+    moveCount_ = kept;
+}
+
+void DeviceGroupSync::applied(const char* module, const char* name, Scheduler::Write mode) {
+    using Write = Scheduler::Write;
+    const bool local = mode == Write::Input || mode == Write::Document;
+    if (local && !moveCount_) return;
+    char param[SharedControls::kParamLen];
+    mm::formatTo(param, sizeof(param), "%s.%s", module, name);
+    int32_t value = 0, requestedValue = 0;
+    if (!Scheduler::instance()->getControlWide(module, name, value)) return;
+    // Due moves played before a timed look reached this boundary. Later moves still belong to the next frames.
+    if (shared_.pending(param, requestedValue)) {
+        if (local || mode == Write::Look) {
+            discardMoves(param);
+            shareValue(param, value);   // supersede sent samples even on a return to the displayed value
+        }
+    } else if (local) {
+        return;   // the next surface pass shares this input
+    } else if (mode != Write::Playback) {
+        shared_.overrideFromLook(param);
+    }
+    updateBaseline(param, value);
+}
+
+void DeviceGroupSync::updateBaseline(const char* param, int32_t value) {
+    // The surface may have mirrored this request before the output moved.
+    const uint32_t key = fnv1a(param, std::strlen(param));
+    for (uint8_t slot = 0; slot < kSlots; slot++)
+        if (slotSeen_[slot].target == key) slotSeen_[slot].value = value;
 }
 
 void DeviceGroupSync::playMoves(bool wait) {
     const int64_t now = FleetTime::nowUs();
     uint8_t kept = 0;
     for (uint8_t i = 0; i < moveCount_; i++) {
-        const Move& m = moves_[i];
+        Move& m = moves_[i];
+        int32_t latest = 0;
+        if (!shared_.pending(m.param, latest)) continue;
+        if (!m.sent) {
+            forEachGroupId(*devices_, [&](const char* id) { sendSample(id, m.param, wait ? m.atUs : 0); });
+            m.sent = true;
+        }
         if (wait && m.atUs > now && m.atUs - now <= kMaxHoldUs) moves_[kept++] = m;
         else shared_.play(m.param, m.value, m.stamp);
     }
     moveCount_ = kept;
 }
 
-bool DeviceGroupSync::shareValue(const char* param, int32_t value, int64_t atUs, Stamp stamp) {
-    if (!devices_) return false;
-    const bool pending = atUs != 0;
-    if (!pending) {
-        stamp = stampNow(*devices_);
-        if (FleetTime::synced()) atUs = FleetTime::nowUs() + kApplyLeadUs;
-    }
-    bool sent = false;
+void DeviceGroupSync::sendSample(const char* id, const char* param, int64_t atUs) {
+    uint8_t msg[160];
+    uint16_t from = 0;
+    sendTimed(msg, shared_.writeValues(msg, sizeof(msg), id, from, param), atUs);
+}
+
+void DeviceGroupSync::shareValue(const char* param, int32_t value) {
+    if (!devices_) return;
+    const Stamp stamp = stampNow(*devices_);
+    const int64_t atUs = FleetTime::synced() ? FleetTime::nowUs() + kApplyLeadUs : 0;
     forEachGroupId(*devices_, [&](const char* id) {
-        if (!shared_.setLocal(SharedControls::keyOf(id), param, value, stamp, pending)) return;
-        sent = true;
-        uint8_t msg[160];   // its own buffer: a merged value's apply moves a slot and reaches here while buf_ still holds the datagram being read
-        uint16_t from = 0;
-        sendTimed(msg, shared_.writeValues(msg, sizeof(msg), id, from, param), atUs);
+        if (shared_.setLocal(SharedControls::keyOf(id), param, value, stamp)) sendSample(id, param, atUs);
     });
-    return sent;
 }
 
 void DeviceGroupSync::lookApplied(const char* name) {

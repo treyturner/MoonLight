@@ -80,6 +80,8 @@ public:
     bool pending(const char* param, int32_t& value) const;
     /// Apply one queued sample and release the last one for periodic sharing.
     void play(const char* param, int32_t value, const Stamp& stamp);
+    /// Retire the previous value of a control supplied by a look.
+    void overrideFromLook(const char* param);
     /// Whether any group holds `value` for `param`: a value a group set here, which is not sent back.
     bool holds(const char* param, int32_t value) const;
     /// Write group `groupId`'s values from `from` into one message, `from` moved past them; only `param` when it is given.
@@ -140,6 +142,7 @@ private:
         int32_t  value = 0;
         Stamp    stamp{};
         bool     pending = false;
+        bool     superseded = false;   ///< a look replaced this value, only its stamp remains relevant
     };
     /// One group's last look, whole or filling in.
     struct Look {

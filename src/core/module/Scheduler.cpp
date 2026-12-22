@@ -188,11 +188,11 @@ void Scheduler::runCallsAtBoundary() {
     }
 }
 
-bool Scheduler::applyAtFrameBoundary(char* text, BoundaryDone done, uintptr_t tag, StateSource source) {
+bool Scheduler::applyAtFrameBoundary(char* text, BoundaryDone done, uintptr_t tag, StateSource source, Write mode) {
     if (!text) return false;
     for (auto& slot : pendingAtBoundary_) {
         if (slot.text) continue;
-        slot = {text, done, tag, source};
+        slot = {text, done, tag, source, mode};
         return true;
     }
     return false;
@@ -203,7 +203,7 @@ void Scheduler::applyPendingAtBoundary() {
         if (!slot.text) continue;
         const PendingAtBoundary entry = slot;
         slot = {};   // free before the apply, so a done callback may queue the next one
-        Immediate scope(*this);
+        Immediate scope(*this, entry.mode);
         const StateDocumentResult r = applyStateDocument(*this, entry.text, entry.source);
         platform::free(entry.text);
         if (entry.done) entry.done(entry.tag, r);
@@ -412,7 +412,7 @@ Scheduler::SetControlResult Scheduler::setControl(const char* moduleName,
         auto& c = ctrls[i];
         if (std::strcmp(c.name, controlName) != 0) continue;
 
-        if (timing && !liveWrite_ && !immediate_ && timing->defer(moduleName, c, valueJson)) return SetControlResult::Ok;
+        if (timing && !liveWrite_ && mode_ == Write::Input && timing->defer(moduleName, c, valueJson)) return SetControlResult::Ok;
 
         // Per-type parse, validate and apply live in Control.cpp; a non-Ok result leaves the storage untouched.
         switch (applyControlValue(c, valueJson, "value")) {
@@ -422,6 +422,7 @@ Scheduler::SetControlResult Scheduler::setControl(const char* moduleName,
             case ApplyResult::Malformed:  return SetControlResult::Malformed;
             case ApplyResult::ReadOnly:   return SetControlResult::ReadOnly;
         }
+        if (timing) timing->applied(moduleName, controlName, mode_);
         // Read before the reaction: it rebuilds the controls, which may move their array, so `c` is not read after it.
         const bool liveControl = c.live;
         reactToControlChange(target, controlName);
