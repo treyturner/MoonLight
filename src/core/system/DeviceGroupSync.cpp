@@ -205,8 +205,7 @@ bool DeviceGroupSync::receiveShared(MoonModule& devices, const uint8_t* pkt, siz
     size_t msgLen = 0;
     if (!osc::readBundle(pkt, len, tag, msg, msgLen)) return handleShared(devices, pkt, len);
     const int64_t at = osc::usOfTimetag(tag);
-    // Keep future values behind earlier samples even when the queue fills.
-    // The periodic snapshot repairs a dropped update after playback.
+    // If the queue fills, drop the future sample to preserve playback order. The periodic snapshot repairs the loss.
     const int64_t now = FleetTime::nowUs();
     if (FleetTime::synced() && at > now && at - now <= kMaxHoldUs && msgLen <= sizeof(Held::msg)) {
         if (heldCount_ == kHeld || !held_.ensure(heldCount_ + 1u)) return true;

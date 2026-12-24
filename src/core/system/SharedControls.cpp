@@ -227,8 +227,7 @@ void SharedControls::overrideFromLook(const char* param, const Scheduler::Write&
 }
 
 void SharedControls::restoreValue(Value& v) {
-    // The scheduler has just written the look's field. Validate the winner against the
-    // current descriptor before the single reaction, even for a newly compiled script.
+    // After the look writes a field, validate the winner against the current descriptor before the module reacts, even for a newly compiled script.
     char module[24], body[32];
     const char* control = nullptr;
     const auto* c = shareable(v.param, module, control);
@@ -295,7 +294,7 @@ bool SharedControls::mergeValues(osc::Reader& r, uint32_t group, Hlc* clock) {
 }
 
 bool SharedControls::coveredByLook(const Value& v, json::JsonDoc& doc) {
-    // On a restart the look can also arrive first. Only fields actually named by it take precedence.
+    // On a restart the look can also arrive first. Only fields named by it take precedence.
     const Look* l = lookOf(v.group, false);
     if (!l || !l->applied || l->rejected || !l->stamp.newerThan(v.stamp)) return false;
     if (!doc.rootNode() && !json::parse(l->text, doc)) return false;
