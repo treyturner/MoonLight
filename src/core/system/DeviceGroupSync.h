@@ -47,11 +47,11 @@ namespace osc { class Reader; }
 ///
 /// A change made here goes out as an OSC bundle whose timetag is the fleet time kApplyLeadUs ahead; a member on the fleet clock holds it until then, so members that hear it at different moments switch together.
 ///
-/// A member off the fleet clock applies it on arrival, and so does one whose change is stamped further ahead than kMaxHoldUs. The device where the change is made applies it at once, so it leads the members by the lead. The Trickle repeats go out plain, as state to converge on.
-class DeviceGroupSync : public ControlSurface {
+/// A member off the fleet clock applies it on arrival, and so does one whose change is stamped further ahead than kMaxHoldUs. On a SuperSync wall with another present member, the origin also waits for that moment, while the surface follows the input immediately. The Trickle repeats go out plain, as state to converge on.
+class DeviceGroupSync : public ControlSurface, private Scheduler::Timing {
 public:
     /// Its buffers belong to `owner`, Discovery, which frees them on release.
-    explicit DeviceGroupSync(MoonModule& owner) : owner_(owner), shared_(owner), buf_(owner), out_(owner), pending_(owner), held_(owner), seen_(owner), tombs_(owner), places_(owner) {}
+    explicit DeviceGroupSync(MoonModule& owner) : owner_(owner), shared_(owner), slotSeen_(owner), buf_(owner), out_(owner), pending_(owner), held_(owner), moves_(owner), seen_(owner), tombs_(owner), places_(owner) {}
 
     /// Once a second: notice a group deleted here, read what arrived, definitions and deletions included, send what Trickle says is due, and save the markers when they changed.
     void tick(MoonModule& devices, char* saved, size_t savedCap);
@@ -95,8 +95,8 @@ public:
     static constexpr int64_t kApplyLeadUs = 100000;
     /// The furthest ahead a change is held, ten leads; one stamped later, from a sender on another time or a crafted datagram, applies on arrival.
     static constexpr int64_t kMaxHoldUs = 10 * kApplyLeadUs;
-    /// How many timed changes a member holds at once; one more applies on arrival.
-    static constexpr uint8_t kHeld = 8;
+    /// Five 20 ms reads per lead, with room for several simultaneous faders and a read of jitter.
+    static constexpr uint8_t kHeld = 32;
 
 protected:
     /// Send one datagram to the groups' address, the seam a test captures.
@@ -131,7 +131,7 @@ private:
     void sendDeletion(const Tomb& t);
     void send(const uint8_t* data, size_t len);
     /// Send a change made here as a bundle applying kApplyLeadUs ahead on the fleet clock, or plain while this device has no fleet time.
-    void sendTimed(const uint8_t* data, size_t len);
+    void sendTimed(const uint8_t* data, size_t len, int64_t atUs);
     /// Handle a received datagram that may be a timed change: hold it until its time, else hand it on.
     bool receiveShared(MoonModule& devices, const uint8_t* pkt, size_t len);
     /// Apply the held changes whose time has come.
@@ -154,6 +154,18 @@ private:
     bool changedHere(uint8_t slot, const char* target, int32_t& value);
     /// Send one change of `param` to every group held.
     void shareValue(const char* param, int32_t value);
+    void sendSample(const char* id, const char* param, int64_t atUs);
+    void applied(const char* module, const char* name, const Scheduler::Write& mode) override;
+    void discardMoves(const char* param);
+    uint8_t nextMove(const char* param);
+    void updateBaseline(const char* param, int32_t value);
+    bool onWall() const;
+    bool defer(const char* module, const ControlDescriptor& c, const char* json) override;
+    bool requested(const char* module, const char* name, int32_t& value) const override;
+    bool deferLook(const char* name, const char* doc, uint32_t id) override;
+    bool shareLook(const char* name, const char* doc, uint32_t localId);
+    bool queueMove(const char* param, int32_t value);
+    void playMoves(bool wait);
     /// True when the datagram is a shared value or part of a look, handled or not.
     bool handleShared(MoonModule& devices, const uint8_t* pkt, size_t len);
     /// Send group `g`'s values and look advertisement, as its definition goes.
@@ -165,7 +177,7 @@ private:
     MoonModule* devices_ = nullptr;   ///< the container the groups live in, met on the first tick
     SharedControls shared_;
     static constexpr uint8_t kSlots = 24;   ///< the Control module's switches, encoders and faders
-    SlotSeen slotSeen_[kSlots] = {};
+    ScratchBuffer<SlotSeen> slotSeen_;
     bool attached_ = false;
     platform::UdpSocket sock_;
     bool open_ = false, loaded_ = false, tombsChanged_ = false;
@@ -174,8 +186,11 @@ private:
     ScratchBuffer<uint8_t> pending_;   ///< a definition or deletion the 20 ms read set aside for the tick
     /// A change that arrived ahead of its time.
     struct Held { int64_t atUs; uint16_t len; uint8_t msg[160]; };
-    ScratchBuffer<Held> held_;     ///< the changes waiting for their time, taken when the socket opens
+    ScratchBuffer<Held> held_;     ///< the changes waiting for their time, grown on demand
     uint8_t heldCount_ = 0;
+    struct Move { int64_t atUs; Stamp stamp; int32_t value; char param[SharedControls::kParamLen]; bool sent; };
+    ScratchBuffer<Move> moves_;   ///< local input has its own slots
+    uint8_t moveCount_ = 0;
     size_t pendingLen_ = 0;
     ScratchBuffer<GroupId> seen_;  ///< the group ids held last second, so a group deleted here is noticed
     uint16_t seenCount_ = 0;

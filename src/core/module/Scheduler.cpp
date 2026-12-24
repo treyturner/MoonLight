@@ -206,11 +206,11 @@ void Scheduler::runCallsAtBoundary() {
     }
 }
 
-bool Scheduler::applyAtFrameBoundary(char* text, BoundaryDone done, uintptr_t tag, StateSource source) {
+bool Scheduler::applyAtFrameBoundary(char* text, BoundaryDone done, uintptr_t tag, StateSource source, Write mode) {
     if (!text) return false;
     for (auto& slot : pendingAtBoundary_) {
         if (slot.text) continue;
-        slot = {text, done, tag, source};
+        slot = {text, done, tag, source, mode};
         return true;
     }
     return false;
@@ -221,6 +221,7 @@ void Scheduler::applyPendingAtBoundary() {
         if (!slot.text) continue;
         const PendingAtBoundary entry = slot;
         slot = {};   // free before the apply, so a done callback may queue the next one
+        Immediate scope(*this, entry.mode);
         const StateDocumentResult r = applyStateDocument(*this, entry.text, entry.source);
         platform::free(entry.text);
         if (entry.done) entry.done(entry.tag, r);
@@ -419,6 +420,8 @@ Scheduler::SetControlResult Scheduler::setControl(const char* moduleName,
         auto& c = ctrls[i];
         if (std::strcmp(c.name, controlName) != 0) continue;
 
+        if (timing && !liveWrite_ && mode_.kind == Write::Input && timing->defer(moduleName, c, valueJson)) return SetControlResult::Ok;
+
         // Per-type parse, validate and apply live in Control.cpp; a non-Ok result leaves the storage untouched.
         switch (applyControlValue(c, valueJson, "value")) {
             case ApplyResult::Ok:         break;
@@ -427,6 +430,7 @@ Scheduler::SetControlResult Scheduler::setControl(const char* moduleName,
             case ApplyResult::Malformed:  return SetControlResult::Malformed;
             case ApplyResult::ReadOnly:   return SetControlResult::ReadOnly;
         }
+        if (timing) timing->applied(moduleName, controlName, mode_);
         // Read before the reaction: it rebuilds the controls, which may move their array, so `c` is not read after it.
         const bool liveControl = c.live;
         reactToControlChange(target, controlName);
@@ -490,10 +494,10 @@ bool boolTyped(MoonModule* target, const char* controlName) {
 }  // namespace
 
 bool Scheduler::getControl(const char* moduleName, const char* controlName,
-                           uint8_t& out) const {
+                           uint8_t& out, bool requested) const {
     // Derived from the wide reader: a surface has 8 bits of travel, so a wider value clamps and a Bool reads back 255.
     int32_t wide = 0;
-    if (!getControlWide(moduleName, controlName, wide)) return false;
+    if (!getControlWide(moduleName, controlName, wide, requested)) return false;
 
     // A Bool is 0/1 at its own width; the surface wants it at full scale.
     MoonModule* target = const_cast<Scheduler*>(this)->firstByName(moduleName);
@@ -504,11 +508,12 @@ bool Scheduler::getControl(const char* moduleName, const char* controlName,
 }
 
 bool Scheduler::getControlWide(const char* moduleName, const char* controlName,
-                               int32_t& out) const {
+                               int32_t& out, bool requested) const {
     if (!moduleName || !controlName) return false;
     MoonModule* target = const_cast<Scheduler*>(this)->firstByName(moduleName);
     if (!target) return false;
 
+    if (requested && timing && timing->requested(moduleName, controlName, out)) return true;
     // 0/1 here, not the byte reader's 0/255: this answers in the control's own units.
     if (std::strcmp(controlName, "enabled") == 0) {
         out = target->enabled() ? 1 : 0;

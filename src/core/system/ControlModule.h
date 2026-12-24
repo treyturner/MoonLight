@@ -557,6 +557,17 @@ public:
         return false;
     }
 
+    /// Finish a scheduled look only after the frame boundary accepted it. The id identifies the pad across a sort.
+    static void finishLook(uintptr_t id, const StateDocumentResult& result) {
+        auto* c = active();
+        if (!c) return;
+        c->mirrorToSurfaces();   // baseline for the next move, while the whole document still applies
+        if (!id) return;
+        if (!result.ok) { c->setStatusf(Severity::Error, "look: %s", result.error); return; }
+        for (uint8_t i = 0; i < c->presetCount_; i++)
+            if (c->presets_[i].id == id) c->recordPreset(c->presets_[i].name, 1u << kEffectsRole, StateSource::Request);
+    }
+
     /// Read the look `name` ahead, off the render loop, so applying it next takes it from memory: @xref{reading-a-look-ahead}. Any other preset, or none, is left out.
     void readAhead(const char* name) {
         if (!effectivelyEnabled()) return;   // a disabled Control holds no task; the apply reads its file
@@ -754,7 +765,7 @@ public:
         if (tc && tc->type == ControlType::Button && !switches_[index]) return;
         // An unchanged target is not rewritten, as in driveSurface; `enabled` is no declared control yet reads back the same way, and rewriting it rebuilds the tree.
         int32_t current = 0;
-        if ((!tc || tc->type != ControlType::Button) && sched->getControlWide(module, name, current)
+        if ((!tc || tc->type != ControlType::Button) && sched->getControlWide(module, name, current, true)
             && (current != 0) == switches_[index]) return;
         char body[32];
         std::snprintf(body, sizeof(body), "{\"value\":%s}", switches_[index] ? "true" : "false");
@@ -828,7 +839,7 @@ public:
         auto* sched = Scheduler::instance();
         if (!sched) return false;
         uint8_t live = 0;
-        if (!sched->getControl(module, name, live)) return false;
+        if (!sched->getControl(module, name, live, true)) return false;
         if (live == value) return false;
         value = live;
         return true;
@@ -853,7 +864,7 @@ public:
         if (kind == SurfaceControl::Encoder) encoders_[index] = value; else faders_[index] = value;
         // An unchanged target is not rewritten: an OSC echo of a sent value would otherwise read as a player taking a self-playing game's control.
         int32_t current = 0;
-        if (sched->getControlWide(module, name, current) && current == value) return;
+        if (sched->getControlWide(module, name, current, true) && current == value) return;
         char body[32];
         std::snprintf(body, sizeof(body), "{\"value\":%u}", static_cast<unsigned>(value));
         sched->setControl(module, name, body);
@@ -1399,6 +1410,12 @@ private:
         if (body && prefetchRevision_ != presetsRevision_) { platform::free(body); body = nullptr; }   // a preset saved, renamed or deleted since
         if (!body) body = readFile(path);
         if (!body) { setStatusf(Severity::Error, "could not read %s", presetName); return false; }
+        // The group shares the look alone. Cut together at the deadline and leave the outgoing layers in place until then. @xref{a-device-group}
+        if (lookOnly && source == StateSource::Request && sched->timing && sched->timing->deferLook(presetName, body, p->id)) {
+            platform::free(body);
+            return true;
+        }
+        Scheduler::Immediate scope(*sched, lookOnly ? Scheduler::Write::Look : Scheduler::Write::Document);
         if (fades && source == StateSource::Live) MoonModule::saveWaiting();   // a change by hand to the look playing saves before it steps aside, as the apply saves it otherwise
         transitionRng_.seed(transitionRng_.next16() ^ static_cast<uint32_t>(platform::micros()));   // a fresh draw each apply
         LookPlayer* player = fades ? LookPlayer::active() : nullptr;
@@ -1415,6 +1432,14 @@ private:
         sched->prepareRequested();   // the subtrees the look changed, as the document asked
         const uint32_t doneAt = platform::micros();
         reportApplied(presetName, {doneAt - readAt, applyAt - readAt, prepareAt - applyAt, doneAt - prepareAt});
+        recordPreset(presetName, roles, source);
+        if (lookOnly) mirrorToSurfaces();
+        if (lookOnly && source != StateSource::Live)
+            for (uint8_t s = 0; s < surfaceCount_; s++) surfaces_[s]->lookApplied(presetName);
+        return true;
+    }
+
+    void recordPreset(const char* presetName, uint8_t roles, StateSource source) {
         // A live look lights its pad and stays out of the file; a saved apply holds each role it sets, the others keeping their holders.
         if (source == StateSource::Live) {
             if (roles & (1u << kEffectsRole)) std::snprintf(liveLook_, sizeof(liveLook_), "%s", presetName);
@@ -1425,11 +1450,7 @@ private:
             markDirty();   // the active presets are this module's file, so the pads light the same after a reboot
         }
         padsRevision_++;
-        // Only a look leaves the board, the rule Home Assistant follows, and only a saved one: a live step stays on this device. @xref{a-device-group}
-        if (lookOnly && source != StateSource::Live)
-            for (uint8_t s = 0; s < surfaceCount_; s++) surfaces_[s]->lookApplied(presetName);
         writeStrip("applied %s", presetName);
-        return true;
     }
 
     bool renamePreset(const char* from, const char* to) {
