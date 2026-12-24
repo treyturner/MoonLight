@@ -34,6 +34,42 @@ v9.0.0 drops the network settings move, the config file conversion and the migra
 
 ## v8.1.0
 
+### Random and StarSky are Twinkle
+
+**Action: *re-add a module*: add a Twinkle where a Random or a StarSky ran, or restore a backup through the File Manager, which brings each back as a Twinkle in its mode.**
+
+Twinkle merges both: `mode` random is Random's look, and twinklefox with `floor` 40 is StarSky's. Random's `fade` and StarSky's `star_fill_ratio`, `usePalette` and `speed` retire; set `density` and `bpm` instead. A night sky is twinklefox, a low `bpm`, `density` near 10, `floor` near 40, the Starlight palette on the Drivers card, and a Rotate modifier. Twinkle is the effect a fresh device starts with.
+
+### The Rubik's cube solves order 3 by the beginner's method
+
+**Action: *none*: a cube of another order turns at random.**
+
+With `randomTurning` off, a 3 x 3 x 3 cube scrambles and then solves itself by the beginner's method, layer by layer. A cube of order 1, 2 or 4 to 8 turns at random, where it played its scramble backwards before.
+
+### Lissajous runs a comet along its curve
+
+**Action: *re-set a control*: set `length` and `xFrequency`.**
+
+`length` replaces `fadeRate`: it sets how much of the curve is lit behind the head, from a dot to the whole figure. `xFrequency` runs 1 to 8 beside the new `yFrequency` and `zFrequency`, so a saved value above 8 clamps to 8, the old default of 64 among them: every saved Lissajous holds its `xFrequency`.
+
+### The live palettes number one higher
+
+**Action: *update a file*: a script that picks a live palette by number adds one.**
+
+The Starlight palette joins the built-in palettes, which number before the live ones, so live palette 66 is 67. A palette saved on a card is stored by its name and stays as it was.
+
+### A new playlist shuffles and draws its transitions
+
+**Action: *none*: a saved playlist keeps the shuffle and the transitions it was saved with.**
+
+A new playlist plays its items in a fresh order each pass, and a new item comes in by a transition drawn at random each time. Turn `shuffle` off for a fixed order, and pick an item's transition to fix its style.
+
+### The FSEQ Player plays one file
+
+**Action: *re-set a control*: pick the file in the FSEQ Player's `file` control. A show of several files becomes a playlist: save a look per file and give each item a duration of 0, which plays it until its file ends or fails to read, so a broken file is skipped.**
+
+The FSEQ Player's own playlist, `shuffle`, `loopMode`, `crossfade` and the previous and next buttons are gone; the Playlist module sequences looks, FSEQ shows among them, with its own order, shuffle, repeat and transitions. The player keeps `file`, saved as its path, and `loop`, on by default; off, the file stops dark at its end. A saved player plays the first file by name until one is picked.
+
 ### HUB75 uses the same blanking controls on every output
 
 **Action: *re-set a control*.**
@@ -262,7 +298,7 @@ The `receivers` of OSC, audio sync and Network Send take a device group's name b
 
 Group members share effects presets and the parameters their switches, encoders and faders drive. A fader mapped to `Drivers.brightness` changes brightness across the group even if the other members map that fader differently. The newer change wins when two arrive together. Members multicast effects presets in chunks and repair missing chunks on request. Driver and layout presets stay on their board.
 
-The group schedules each change 100 ms ahead on the fleet clock. On a SuperSync wall with a synced clock and another present wall member, the board where you make the change waits for that same moment. Its controls follow your hand immediately. Local output stays immediate in other setups. A member back from a restart takes the group's values within seconds. These travel on the groups' address, 239.255.77.79 port 65510. A script sets a member by MAC with `field: "mac"`; the `device` field takes the picker's index, a number.
+The group schedules each change 100 ms ahead on the fleet clock. On a SuperSync wall with a synced clock and another present wall member, the board where you make the change waits for that same moment. Its controls follow your hand immediately. The wall cuts to a shared look together, even when the pad specifies a fade. Local output stays immediate in other setups. A member back from a restart takes the group's values within seconds. These travel on the groups' address, 239.255.77.79 port 65510. A script sets a member by MAC with `field: "mac"`; the `device` field takes the picker's index, a number.
 
 ### A `latest` host's firmware id is `host-<os>-<arch>`
 

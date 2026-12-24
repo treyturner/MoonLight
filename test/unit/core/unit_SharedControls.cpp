@@ -4,6 +4,7 @@
 /// A device group carries its members' shared controls: a slot's change goes out as what it drives, by name, value and stamp, the newer stamp winning on every member; a value the group set is not sent on; a look is fetched from its maker once per stamp; only what an effects preset may set applies; a full table keeps the newest values.
 
 #include "doctest.h"
+#include "unit/core/look_recorder.h"
 #include "dirty_hook.h"   // DirtyHookGuard
 #include "core/module/Scheduler.h"
 #include "core/services/OscPacket.h"
@@ -291,6 +292,10 @@ struct LookCase {
     RecordingSync sync{*m.devices};
     LookCase() { sync.tick(*m.devices, m.saved, sizeof(m.saved)); }
     ~LookCase() { sync.close(); }
+    void hearValue(const char* param, int32_t value, uint64_t stamp) {
+        const auto msg = valuesMessage(m.id(), param, value, stamp);
+        sync.handle(*m.devices, msg.data(), msg.size());
+    }
     /// Hear chunks `indices` of `doc`, look `name` stamped `hlc`.
     void hear(const char* name, uint64_t hlc, const std::string& doc, std::initializer_list<uint32_t> indices) {
         for (uint32_t i : indices) { const auto c = lookChunk(m.id(), name, hlc, doc, i); sync.handle(*m.devices, c.data(), c.size()); }
@@ -707,8 +712,7 @@ TEST_CASE("SuperSync waits only for a present wall peer and a newer remote write
     SUBCASE("newer remote stamp") {
         m.scheduler.setControl("Lamp", "brightness", R"({"value":81})");
         t.after(20);   // the timed packet has left the origin
-        const auto msg = valuesMessage(m.id(), "Lamp.brightness", 22, uint64_t{5000} << 16);
-        t.sync.handle(*m.devices, msg.data(), msg.size());
+        t.hearValue("Lamp.brightness", 22, uint64_t{5000} << 16);
         t.after(150);
         CHECK(m.lamp->brightness == 22);
         m.control->mirrorToSurfaces();
@@ -720,14 +724,16 @@ TEST_CASE("SuperSync waits only for a present wall peer and a newer remote write
 }
 
 TEST_CASE("SuperSync sends a saved look immediately and lights the latest pad only at the scheduled frame boundary") {
-    PresetFile first("first", R"({"Effects":{"speed":32}})"), last("last", R"({"Effects":{"speed":77}})");
+    look_test::LookRecorder player;
+    const LookTransition fade{Transition::Iris, 1000};
+    PresetFile first("first", R"({"Effects":{"$patch":"replace","speed":32}})"), last("last", R"({"Effects":{"$patch":"replace","speed":77}})");
     Wall t; auto& m = t.m;
     m.lamp->setName("Effects");
     m.scheduler.setControl("Control", "fader1Target", R"({"value":"Effects.speed"})");
     m.control->mirrorToSurfaces();
     REQUIRE(m.control->applyLookByName("first"));
     t.after(40);
-    REQUIRE(m.control->applyLookByName("last"));
+    REQUIRE(m.control->applyLookByName("last", StateSource::Request, fade));
     CHECK(t.sync.to(SharedControls::kChunkAddress).size() == 2);
     t.after(100); m.scheduler.preparePending();
     CHECK(m.lamp->speed == 1);
@@ -738,7 +744,10 @@ TEST_CASE("SuperSync sends a saved look immediately and lights the latest pad on
     CHECK(m.lamp->speed == 77);
     CHECK(std::string(m.control->currentLook()) == "last");
     CHECK(t.sync.to(SharedControls::kChunkAddress).size() == 2);
-    REQUIRE(m.control->applyLookByName("first", StateSource::Live));
+    CHECK(player.asked.empty());   // the wall cuts together, even when a pad requests a fade
+    REQUIRE(m.control->applyLookByName("first", StateSource::Live, fade));
+    REQUIRE(player.asked.size() == 1);
+    CHECK(player.asked[0].style == Transition::Iris);
     CHECK(m.lamp->speed == 32);
     m.control->mirrorToSurfaces();
     CHECK(t.sync.sent.size() == 2);
@@ -819,8 +828,7 @@ TEST_CASE("SuperSync applies a script's newly declared control at the look bound
     uint8_t expected = 72;
     SUBCASE("the document supplies the initial value") {}
     SUBCASE("a newer value arrived while the script control was still absent") {
-        const auto move = valuesMessage(m.id(), "Effects.late", 91, uint64_t{5000} << 16);
-        t.sync.handle(*m.devices, move.data(), move.size());
+        t.hearValue("Effects.late", 91, uint64_t{5000} << 16);
         expected = 91;
     }
     m.scheduler.preparePending();
@@ -919,25 +927,21 @@ TEST_CASE("a full receiver waits for the scheduled samples and picks up the late
     CHECK(m.lamp->brightness == 10);
     t.after(100);
     CHECK(m.lamp->brightness == 39 + DeviceGroupSync::kHeld);
-    const auto repeat = valuesMessage(m.id(), "Lamp.brightness", 40 + DeviceGroupSync::kHeld, uint64_t{5000 + DeviceGroupSync::kHeld} << 16);
-    t.sync.handle(*m.devices, repeat.data(), repeat.size());
+    t.hearValue("Lamp.brightness", 40 + DeviceGroupSync::kHeld, uint64_t{5000 + DeviceGroupSync::kHeld} << 16);
     CHECK(m.lamp->brightness == 40 + DeviceGroupSync::kHeld);
 }
 
 TEST_CASE("a repaired look respects newer values, including ones received before the missing chunk") {
-    LookCase t;
-    auto& m = t.m;
+    LookCase t; auto& m = t.m;
     m.scheduler.setControl("Control", "fader1Target", R"({"value":"Lamp.speed"})");
     const uint64_t stamp = uint64_t{5000} << 16;
     std::string doc = R"({"Lamp":{"speed":25,"brightness":65}})";
     doc.resize(SharedControls::kChunkBytes + 1, ' ');
     t.hear("slow", stamp, doc, {0});
-    const auto fast = valuesMessage(m.id(), "Lamp.speed", 90, stamp + 1);
-    const auto dim = valuesMessage(m.id(), "Lamp.brightness", 30, stamp - 1);
     m.control->mirrorToSurfaces();
     t.sync.sent.clear();
-    t.sync.handle(*m.devices, fast.data(), fast.size());
-    t.sync.handle(*m.devices, dim.data(), dim.size());
+    t.hearValue("Lamp.speed", 90, stamp + 1);
+    t.hearValue("Lamp.brightness", 30, stamp - 1);
     REQUIRE(m.lamp->speed == 90);
     t.hear("slow", stamp, doc, {1});
     settleLook(t.sync, m);
@@ -945,15 +949,14 @@ TEST_CASE("a repaired look respects newer values, including ones received before
     CHECK(m.lamp->speed == 90);
     m.control->mirrorToSurfaces();
     CHECK(t.sync.to(SharedControls::kValuesAddress).empty());
-    t.sync.handle(*m.devices, fast.data(), fast.size());
+    t.hearValue("Lamp.speed", 90, stamp + 1);
     CHECK(m.lamp->speed == 90);
     CHECK(m.control->value(SurfaceControl::Fader, 0) == 90);
 }
 
 TEST_CASE("a live playlist changes only the local output and leaves the group's digest and repeats intact") {
     PresetFile preset("dim", R"({"Effects":{"brightness":25}})");
-    LookCase t;
-    auto& m = t.m;
+    LookCase t; auto& m = t.m;
     m.lamp->setName("Effects");
     m.scheduler.setControl("Control", "fader1Target", R"({"value":"Effects.brightness"})");
     m.control->mirrorToSurfaces();
@@ -982,19 +985,15 @@ TEST_CASE("a live playlist changes only the local output and leaves the group's 
 }
 
 TEST_CASE("a repeat arriving after a newer look restores only controls outside the look") {
-    LookCase t;
-    auto& m = t.m;
+    LookCase t; auto& m = t.m;
     const uint64_t stamp = uint64_t{5000} << 16;
     t.hear("slow", stamp, R"({"Lamp":{"speed":25}})", {0});
     settleLook(t.sync, m);
     REQUIRE(m.lamp->speed == 25);
-    const auto old = valuesMessage(m.id(), "Lamp.speed", 90, stamp - 1);
-    const auto other = valuesMessage(m.id(), "Lamp.brightness", 40, stamp - 1);
-    t.sync.handle(*m.devices, old.data(), old.size());
-    t.sync.handle(*m.devices, other.data(), other.size());
+    t.hearValue("Lamp.speed", 90, stamp - 1);
+    t.hearValue("Lamp.brightness", 40, stamp - 1);
     CHECK(m.lamp->speed == 25);
     CHECK(m.lamp->brightness == 40);
-    const auto newer = valuesMessage(m.id(), "Lamp.speed", 77, stamp + 1);
-    t.sync.handle(*m.devices, newer.data(), newer.size());
+    t.hearValue("Lamp.speed", 77, stamp + 1);
     CHECK(m.lamp->speed == 77);
 }
