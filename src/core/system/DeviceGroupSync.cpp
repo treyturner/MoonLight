@@ -44,24 +44,23 @@ void DeviceGroupSync::tick(MoonModule& devices, char* saved, size_t savedCap) {
 }
 
 void DeviceGroupSync::readAll(MoonModule& devices) {
-    noticeDeleted(devices);   // before what arrived, so a copy of a group deleted here since the last second meets its marker
+    noticeDeleted(devices);   // before what arrived, so a copy of a group deleted here since the last read meets its marker
     if (pendingLen_) handle(devices, pending_.data(), pendingLen_);   // the definition or deletion the 20 ms read set aside
     pendingLen_ = 0;
     for (int n = 0; open_ && n < 16; n++) {   // a bounded drain, as Discovery's
-        const int len = sock_.recvFrom(buf_.data(), buf_.count());
+        const int len = readDatagram(buf_.data(), buf_.count());
         if (len <= 0) break;
         handle(devices, buf_.data(), static_cast<size_t>(len));
     }
     holdGroups(devices);   // after what arrived, so a group created by it is held, and noticed when deleted here
 }
 
-void DeviceGroupSync::receive(MoonModule& devices) {
-    if (!loaded_) return;   // the markers first, so a copy of a deleted group meets its marker
+bool DeviceGroupSync::receive(MoonModule& devices) {
+    if (!loaded_) return false;   // the markers first, so a copy of a deleted group meets its marker
     devices_ = &devices;
-    // Shared values, look chunks and places apply now; a definition or deletion, which may create or remove a module, waits for the once-a-second tick, and the read stops until it has.
     applyDue(devices);
     for (int n = 0; open_ && !pendingLen_ && n < 16; n++) {
-        const int len = sock_.recvFrom(buf_.data(), buf_.count());
+        const int len = readDatagram(buf_.data(), buf_.count());
         if (len <= 0) break;
         if (takeNow(devices, buf_.data(), static_cast<size_t>(len))) continue;
         std::memcpy(pending_.data(), buf_.data(), static_cast<size_t>(len));
@@ -69,6 +68,7 @@ void DeviceGroupSync::receive(MoonModule& devices) {
     }
     shared_.tickLooks(FleetTime::nowUs(), FleetTime::synced(), kMaxHoldUs);
     sendLookChunks(devices);
+    return pendingLen_ != 0;   // a full callback queue leaves the packet here for the next read
 }
 
 

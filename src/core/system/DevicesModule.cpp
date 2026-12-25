@@ -5,6 +5,16 @@
 
 namespace mm {
 
+void DevicesModule::tick20ms() MM_NONBLOCKING {
+    MoonModule::tick20ms();
+    if (parent() && groupSync_.receive(*parent())) {
+        if (auto* s = Scheduler::instance()) s->callAtFrameBoundary(*this, [](MoonModule& m) {
+            if (m.parent()) static_cast<DevicesModule&>(m).groupSync_.resume(*m.parent());
+        });
+    }
+    if (FleetClock* c = fleetClock()) c->poll();
+}
+
 void DevicesModule::writeListRowDetail(JsonSink& sink, ListRow row) const {
     if (row >= deviceCount_) { sink.append("{}"); return; }
     const Device& d = devices_[row];

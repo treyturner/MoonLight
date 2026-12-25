@@ -70,6 +70,7 @@ add_executable(mm_tests
     unit/core/unit_ClockSync.cpp
     unit/core/unit_FleetClock.cpp
     unit/core/unit_DeviceGroup.cpp
+    unit/core/unit_DeviceGroupReceive.cpp
     unit/core/unit_DevicesModule_growth.cpp
     unit/core/unit_DevicesModule_hue.cpp
     unit/core/unit_TaskTable.cpp

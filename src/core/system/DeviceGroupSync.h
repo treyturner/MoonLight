@@ -33,7 +33,7 @@ namespace osc { class Reader; }
 ///
 /// **Catch-up is anti-entropy.** The shared values and the look's advertisement ride the definition's Trickle repeats with their stamps, and a member whose values differ resets its interval (RFC 6206), so a member back from a restart takes the newer values within seconds and its older saved ones cannot win.
 ///
-/// **Read every 20 ms.** Shared values and look chunks apply on the 20 ms read, so a change reaches the members within a frame or two; a definition or deletion, which may create or remove a module, waits for the once-a-second tick.
+/// **Read every 20 ms.** Shared values and look chunks enter on the 20 ms read. A definition or deletion can change the module tree, so the next frame boundary handles it and reads the packets behind it in order.
 ///
 /// **Who keeps a group.** Its members and the device that made it. A member that hears of a group it lacks creates it, as the API adds a module, so it saves and shows like any other; a device the group's members leave out drops it.
 ///
@@ -56,8 +56,10 @@ public:
     /// Once a second: notice a group deleted here, read what arrived, definitions and deletions included, send what Trickle says is due, and save the markers when they changed.
     void tick(MoonModule& devices, char* saved, size_t savedCap);
 
-    /// Every 20 ms: apply the shared values, look chunks and places that arrived, setting aside a definition or deletion for the tick, apply a whole look at its time, and send the chunks due.
-    void receive(MoonModule& devices);
+    /// Read every 20 ms. True asks Discovery to resume at the next frame boundary, when the tree can change.
+    bool receive(MoonModule& devices);
+    /// The one-second tick can drain the waiting packet first.
+    void resume(MoonModule& devices) { if (pendingLen_) readAll(devices); }
     /// Whether the 20 ms read applies datagram `pkt` now: a shared value, a look chunk or a place, none of which creates a module.
     bool takeNow(MoonModule& devices, const uint8_t* pkt, size_t len);
 
@@ -99,6 +101,8 @@ public:
     static constexpr uint8_t kHeld = 8;
 
 protected:
+    /// Read one group datagram, in arrival order.
+    virtual int readDatagram(uint8_t* data, size_t cap) { return sock_.recvFrom(data, cap); }
     /// Send one datagram to the groups' address, the seam a test captures.
     virtual void transmit(const uint8_t* data, size_t len);
 
@@ -117,7 +121,7 @@ private:
     void rename(MoonModule& devices, DeviceGroup& g, const char* to);
     static bool parseTomb(char* entry, Tomb& t);
     void handleDeletion(MoonModule& devices, const uint8_t* pkt, size_t len);
-    /// Mark every group held last second and gone now, unless this sync removed it: a group the user deleted here.
+    /// Mark every group held at the last read and gone now, unless this sync removed it: a group the user deleted here.
     void noticeDeleted(MoonModule& devices);
     /// Remove a group held under a marker, retried each second, and remember the groups held for the next noticeDeleted.
     void holdGroups(MoonModule& devices);
@@ -171,13 +175,13 @@ private:
     bool open_ = false, loaded_ = false, tombsChanged_ = false;
     ScratchBuffer<uint8_t> buf_;   ///< one datagram, taken when the socket opens
     ScratchBuffer<uint8_t> out_;   ///< one datagram to send, a look's chunk or request, taken on the first
-    ScratchBuffer<uint8_t> pending_;   ///< a definition or deletion the 20 ms read set aside for the tick
+    ScratchBuffer<uint8_t> pending_;   ///< a definition or deletion waiting for the frame boundary
     /// A change that arrived ahead of its time.
     struct Held { int64_t atUs; uint16_t len; uint8_t msg[160]; };
     ScratchBuffer<Held> held_;     ///< the changes waiting for their time, taken when the socket opens
     uint8_t heldCount_ = 0;
     size_t pendingLen_ = 0;
-    ScratchBuffer<GroupId> seen_;  ///< the group ids held last second, so a group deleted here is noticed
+    ScratchBuffer<GroupId> seen_;  ///< the group ids held at the last read, so a group deleted here is noticed
     uint16_t seenCount_ = 0;
     ScratchBuffer<Tomb> tombs_;    ///< the deletion markers
     uint8_t tombCount_ = 0;
