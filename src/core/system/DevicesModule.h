@@ -261,11 +261,7 @@ public:
     }
 
     /// Read the groups' messages, so a shared control changed on a member applies here within a frame or two.
-    void tick20ms() MM_NONBLOCKING override {
-        MoonModule::tick20ms();
-        if (parent()) groupSync_.receive(*parent());
-        if (FleetClock* c = fleetClock()) c->poll();
-    }
+    void tick20ms() MM_NONBLOCKING override;
 
     /// Whether a deletion marker names the group with this id, so a new group takes another.
     bool groupDeleted(const char* id) const { return groupSync_.deleted(id); }
